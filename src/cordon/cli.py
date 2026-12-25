@@ -28,6 +28,13 @@ from cordon.policy import (
     PolicyError,
     extract_and_evaluate_patch,
 )
+from cordon.proxy import (
+    HostLLMProxy,
+    ProxyAuditEvent,
+    ProxyConfig,
+    ProxyConfigError,
+    ProxyError,
+)
 from cordon.sandbox import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TASKS_MAX,
@@ -248,6 +255,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Directory for per-run artifacts (defaults to <ledger_dir>/artifacts when --ledger is set).",
     )
     exec_parser.add_argument(
+        "--proxy-config",
+        help="Path to TOML host LLM proxy configuration file.",
+    )
+    exec_parser.add_argument(
+        "--no-proxy-bridge",
+        action="store_true",
+        help="Disable the in-sandbox loopback TCP-to-UDS bridge (requires --proxy-config).",
+    )
+    exec_parser.add_argument(
         "cmd",
         nargs=argparse.REMAINDER,
         help="Command to run inside the sandbox (precede with '--').",
@@ -316,6 +332,16 @@ def _load_policy_config(args: argparse.Namespace) -> PolicyConfig | None:
     return base
 
 
+def _load_proxy_config(args: argparse.Namespace) -> ProxyConfig | None:
+    if args.proxy_config is None:
+        if args.no_proxy_bridge:
+            raise ProxyConfigError("--no-proxy-bridge requires --proxy-config.")
+        return None
+    config = ProxyConfig.from_toml(args.proxy_config)
+    config.resolve_secrets(os.environ)
+    return config
+
+
 def _store_artifact_if_configured(
     *,
     ledger: RunLedger | None,
@@ -367,7 +393,8 @@ def _cmd_exec(args: argparse.Namespace) -> int:
             max_output_bytes=args.max_output_bytes,
         )
         policy_config = _load_policy_config(args)
-    except (SandboxError, PolicyError) as exc:
+        proxy_config = _load_proxy_config(args)
+    except (SandboxError, PolicyError, ProxyError) as exc:
         print(f"cordon exec: {exc}", file=sys.stderr)
         return 2
 
@@ -403,12 +430,47 @@ def _cmd_exec(args: argparse.Namespace) -> int:
                 )
                 ledger_active_status = RunStatus.RUNNING
 
-            config = SandboxConfig(
-                workdir=wt.worktree_dir,
-                mode=SandboxMode(args.mode),
-                limits=limits,
-            )
-            result = run_in_sandbox(config, cmd)
+            proxy: HostLLMProxy | None = None
+            try:
+                proxy_sock_path: Path | None = None
+                proxy_token: str | None = None
+                if proxy_config is not None:
+                    active_ledger = ledger
+
+                    def _audit_sink(evt: ProxyAuditEvent) -> None:
+                        if active_ledger is None:
+                            return
+                        try:
+                            active_ledger.append_event(
+                                run_id,
+                                stage="proxy",
+                                event_type=evt.event_type,
+                                payload=evt.to_dict(),
+                            )
+                        except LedgerError:
+                            pass
+
+                    proxy = HostLLMProxy(
+                        proxy_config,
+                        audit_callback=_audit_sink,
+                        host_env=os.environ,
+                    )
+                    handle = proxy.start()
+                    proxy_sock_path = handle.socket_path
+                    proxy_token = handle.token
+
+                config = SandboxConfig(
+                    workdir=wt.worktree_dir,
+                    mode=SandboxMode(args.mode),
+                    limits=limits,
+                    proxy_socket_path=proxy_sock_path,
+                    proxy_token=proxy_token,
+                    enable_loopback_bridge=not args.no_proxy_bridge,
+                )
+                result = run_in_sandbox(config, cmd)
+            finally:
+                if proxy is not None:
+                    proxy.close()
             _flush_sandbox_output(args, result)
 
             _store_artifact_if_configured(
@@ -533,7 +595,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
             for violation in policy_result.violations:
                 print(f"  - [{violation.code}] {violation.message}", file=sys.stderr)
             return POLICY_REJECTED_EXIT_CODE
-    except (WorktreeError, SandboxError, PolicyError, LedgerError) as exc:
+    except (WorktreeError, SandboxError, PolicyError, LedgerError, ProxyError) as exc:
         if ledger is not None and ledger_active_status in (
             RunStatus.CREATED,
             RunStatus.RUNNING,

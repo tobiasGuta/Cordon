@@ -19,6 +19,8 @@ Every worker executes inside a `bwrap` mount namespace with `cwd` set to `/work`
 | `/work/.github` | `ro` (enforced) | Existing `.github/` or empty `0o555` guard dir | In `rw` mode, always overlaid read-only so workers cannot create, edit, rename, or delete CI workflows. Symlink or non-directory `.github` fails closed. |
 | `/cordon/task.json` | `ro` | Host-generated temp JSON file | Read-only task specification (future worker stage; path reserved in v1.0). |
 | `/cordon/out/result.json` | `rw` (dedicated dir) | Host-created temp output directory | Writable even when `/work` is `ro` so read-only workers can emit structured results. |
+| `/cordon/proxy.sock` | `rw` (single socket) | Per-run `0o600` host Unix socket inside `0o700` temp dir | Mounted only when `--proxy-config` / `proxy_socket_path` is enabled. Sole egress channel under `--unshare-net`. |
+| `/cordon/bridge.py` | `ro` | `src/cordon/bridge.py` | Self-contained loopback-to-UDS TCP forwarder; mounted only when proxy mode is enabled with `enable_loopback_bridge=True`. |
 
 > **Milestone 1 status:** `sandbox.py` currently supports `extra_ro_binds` and `extra_env` primitives to mount `/cordon/task.json` and bind future worker artifacts. Dedicated `/cordon/out` orchestration is wired in a later milestone without changing this contract.
 
@@ -36,8 +38,11 @@ Sandboxes always run with `--clearenv`. Only the following variables are permitt
 | `CORDON_WORKDIR` | `/work` | Reserved for worker runs |
 | `CORDON_TASK_SPEC` | `/cordon/task.json` | Reserved for worker runs |
 | `CORDON_RESULT_PATH` | `/cordon/out/result.json` | Reserved for worker runs |
+| `CORDON_PROXY_SOCK` | `/cordon/proxy.sock` | Only when proxy mode is enabled |
+| `CORDON_PROXY_TOKEN` | Ephemeral per-run token | Only when proxy mode is enabled |
+| `CORDON_PROXY_URL` | `http://127.0.0.1:<port>` | Only when proxy mode and loopback bridge are enabled |
 
-No host environment variables, tokens, SSH agent sockets, or credentials are ever passed into the sandbox.
+No host environment variables, real API keys, tokens, SSH agent sockets, or credentials are ever passed into the sandbox.
 
 ## 3. Task Spec JSON (`/cordon/task.json`)
 
@@ -108,4 +113,18 @@ The worker's `result.json` is strictly advisory. After the sandbox terminates (a
    - Policy gates enforced on the host:
      - In `ro` mode: diff MUST be empty.
      - In all modes: zero modifications, creations, deletions, or symlink substitutions under `.github/` or `.git`.
-3. **Teardown**: The host guarantees removal of the transient `systemd-run` scope, any Cordon-created mountpoint stubs, and the temporary `cordon-run-*` directory (bare mirror + detached worktree) even after timeouts, OOM kills, or worker errors.
+3. **Teardown**: The host guarantees removal of the transient `systemd-run` scope, any Cordon-created mountpoint stubs, the per-run proxy socket directory, and the temporary `cordon-run-*` directory (bare mirror + detached worktree) even after timeouts, OOM kills, or worker errors.
+
+## 6. Host LLM Proxy Contract (Milestone 3)
+
+When `--proxy-config <path.toml>` is passed to `cordon exec` (or `HostLLMProxy` is paired with `SandboxConfig.proxy_socket_path`), `--unshare-net` remains fully intact. Workers reach allowlisted upstream endpoints solely through the host-side Unix domain socket:
+
+- **Route prefixes**: Workers send HTTP/1.1 requests to normalized route prefixes (e.g., `/openai/v1/chat/completions`, `/anthropic/v1/messages`, `/gemini/...`, `/ollama/...`). The proxy matches the longest allowlisted prefix, strips the prefix, and joins any remainder path cleanly onto the configured `upstream_base_url`.
+- **Loopback bridge**: By default (`enable_loopback_bridge=True`), the sandbox runs `/usr/bin/python3 /cordon/bridge.py -- <cmd...>`, binding an ephemeral `127.0.0.1:<port>` inside the isolated network namespace and forwarding raw TCP streams bidirectionally to `/cordon/proxy.sock`. It sets `CORDON_PROXY_URL=http://127.0.0.1:<port>` and stays completely silent on `stdout`. Pass `--no-proxy-bridge` to communicate directly over `CORDON_PROXY_SOCK`.
+- **Ephemeral auth & credential injection**: Every request must present the per-run `CORDON_PROXY_TOKEN` via `X-Cordon-Proxy-Token` or `Authorization: Bearer <token>`. The proxy strips inbound `Authorization`, `X-Cordon-Proxy-Token`, `x-api-key`, `x-goog-api-key`, `Cookie`, `Proxy-*`, and hop-by-hop headers before injecting the host-side secret from the route's `auth_env_var`.
+- **Anti-SSRF & smuggling defenses**:
+  - Rejects `CONNECT`, `TRACE`, absolute-URI targets, authority confusion (`@`), backslashes, `#` fragments, NUL/control chars, and raw or percent-encoded path traversal (`..`, `%2e%2e`, `%2f`, `%5c`) with `403 Forbidden`.
+  - Rejects duplicate `Content-Length`, conflicting `Content-Length` + `Transfer-Encoding`, and unsupported `Transfer-Encoding` with `400 Bad Request`.
+  - Resolves upstream DNS once per request on the host, rejects non-global IPs unless `allow_private_upstream=true`, pins the TCP connection to the resolved IP while preserving TLS `server_hostname` (SNI) and `Host` header (including non-default ports), and blocks all `3xx` upstream redirects with `403 Forbidden`.
+- **Streaming, budgets & concurrency**: Responses with bodies stream incrementally via HTTP/1.1 `Transfer-Encoding: chunked` + `Connection: close` (preserving SSE `text/event-stream`). Per-run atomic limits enforce `max_requests`, `max_request_bytes`, `max_total_request_bytes`, `max_response_bytes`, `max_total_response_bytes` (`429` / `413`), and `max_concurrent_connections` (`503`) with client and upstream timeouts.
+- **Zero-leak & audit**: Real host secrets (raw and URL-encoded) are scrubbed from forwarded response headers, status reasons, streamed response bodies (boundary-safe), error payloads, and audit metadata. When `--ledger` is enabled, `PROXY_REQUEST`, `PROXY_BLOCKED`, and `PROXY_BUDGET_EXCEEDED` events record structured metadata (route, method, query-stripped path, status code, byte counts, duration, blocked reason) without bodies or credentials.

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -31,6 +32,12 @@ _SYSTEMD_HOST_ENV_KEYS: tuple[str, ...] = (
     "DBUS_SESSION_BUS_ADDRESS",
 )
 _SYSTEM_OPTIONAL_PATHS: tuple[str, ...] = ("/lib", "/lib64", "/bin")
+_RESERVED_PROXY_ENV_KEYS: frozenset[str] = frozenset(
+    {"CORDON_PROXY_SOCK", "CORDON_PROXY_TOKEN", "CORDON_PROXY_URL"}
+)
+_SANDBOX_PROXY_SOCK_PATH = "/cordon/proxy.sock"
+_SANDBOX_BRIDGE_PATH = "/cordon/bridge.py"
+_SANDBOX_PYTHON_PATH = "/usr/bin/python3"
 
 
 class SandboxError(Exception):
@@ -102,6 +109,9 @@ class SandboxConfig:
     limits: ResourceLimits = field(default_factory=ResourceLimits)
     extra_env: Mapping[str, str] = field(default_factory=dict)
     extra_ro_binds: tuple[tuple[Path, str], ...] = ()
+    proxy_socket_path: Path | None = None
+    proxy_token: str | None = None
+    enable_loopback_bridge: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, SandboxMode):
@@ -112,10 +122,18 @@ class SandboxConfig:
         object.__setattr__(self, "workdir", Path(self.workdir))
         if not isinstance(self.limits, ResourceLimits):
             raise SandboxConfigError("limits must be a ResourceLimits instance.")
+        if not isinstance(self.enable_loopback_bridge, bool):
+            raise SandboxConfigError(
+                f"enable_loopback_bridge must be a boolean, got {self.enable_loopback_bridge!r}"
+            )
         validated_env: dict[str, str] = {}
         for key, value in self.extra_env.items():
             if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
                 raise SandboxConfigError(f"Invalid environment variable name: {key!r}")
+            if key in _RESERVED_PROXY_ENV_KEYS:
+                raise SandboxConfigError(
+                    f"Environment variable {key!r} is reserved for host proxy configuration."
+                )
             if not isinstance(value, str) or "\x00" in value:
                 raise SandboxConfigError(f"Invalid environment variable value for {key!r}")
             validated_env[key] = value
@@ -129,6 +147,32 @@ class SandboxConfig:
                 raise SandboxConfigError(f"Invalid extra_ro_binds destination: {dst!r}")
             validated_binds.append((src_path, dst))
         object.__setattr__(self, "extra_ro_binds", tuple(validated_binds))
+
+        if self.proxy_socket_path is not None:
+            sock_path = Path(self.proxy_socket_path)
+            if not os.path.lexists(sock_path):
+                raise SandboxConfigError(f"proxy_socket_path does not exist: {sock_path}")
+            if sock_path.is_symlink():
+                raise SandboxPolicyError(f"Refusing to mount symlinked proxy socket: {sock_path}")
+            st = sock_path.lstat()
+            if not stat.S_ISSOCK(st.st_mode):
+                raise SandboxConfigError(
+                    f"proxy_socket_path must be a Unix domain socket: {sock_path}"
+                )
+            if (
+                not isinstance(self.proxy_token, str)
+                or not self.proxy_token
+                or "\x00" in self.proxy_token
+                or "\r" in self.proxy_token
+                or "\n" in self.proxy_token
+            ):
+                raise SandboxConfigError(
+                    "proxy_token must be a non-empty string without control characters when "
+                    "proxy_socket_path is set."
+                )
+            object.__setattr__(self, "proxy_socket_path", sock_path)
+        elif self.proxy_token is not None:
+            raise SandboxConfigError("proxy_token requires proxy_socket_path.")
 
 
 @dataclass(frozen=True)
@@ -293,11 +337,26 @@ def _build_bwrap_args(
         "CORDON_MODE": config.mode.value,
     }
     sandbox_env.update(config.extra_env)
+
+    effective_command = list(command)
+    if config.proxy_socket_path is not None:
+        assert config.proxy_token is not None
+        args.extend(["--dir", "/cordon"])
+        args.extend(["--bind", str(config.proxy_socket_path), _SANDBOX_PROXY_SOCK_PATH])
+        sandbox_env["CORDON_PROXY_SOCK"] = _SANDBOX_PROXY_SOCK_PATH
+        sandbox_env["CORDON_PROXY_TOKEN"] = config.proxy_token
+        if config.enable_loopback_bridge:
+            bridge_path = Path(__file__).resolve().parent / "bridge.py"
+            if not os.path.lexists(bridge_path) or bridge_path.is_symlink() or not bridge_path.is_file():
+                raise SandboxConfigError(f"Loopback bridge script missing or invalid: {bridge_path}")
+            args.extend(["--ro-bind", str(bridge_path), _SANDBOX_BRIDGE_PATH])
+            effective_command = [_SANDBOX_PYTHON_PATH, _SANDBOX_BRIDGE_PATH, "--", *command]
+
     for key, value in sandbox_env.items():
         args.extend(["--setenv", key, value])
 
     args.append("--")
-    args.extend(command)
+    args.extend(effective_command)
     return args
 
 

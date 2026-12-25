@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -376,11 +377,13 @@ class RunLedger:
             _ensure_private_dir(self.db_path.parent)
             _ensure_private_dir(self.artifact_dir)
 
+        self._lock = threading.RLock()
         try:
             self._conn = sqlite3.connect(
                 str(self.db_path),
                 timeout=_BUSY_TIMEOUT_MS / 1000.0,
                 isolation_level=None,
+                check_same_thread=False,
             )
         except sqlite3.Error as exc:
             raise LedgerError(f"Failed to open ledger database {self.db_path}: {exc}") from exc
@@ -415,12 +418,14 @@ class RunLedger:
 
     def journal_mode(self) -> str:
         """Return the active SQLite journal_mode (lowercase)."""
-        row = self._conn.execute("PRAGMA journal_mode").fetchone()
-        return str(row[0]).lower() if row is not None else ""
+        with self._lock:
+            row = self._conn.execute("PRAGMA journal_mode").fetchone()
+            return str(row[0]).lower() if row is not None else ""
 
     def close(self) -> None:
-        self._secure_db_files()
-        self._conn.close()
+        with self._lock:
+            self._secure_db_files()
+            self._conn.close()
 
     def __enter__(self) -> RunLedger:
         return self
@@ -479,45 +484,46 @@ class RunLedger:
         cmd_json = json.dumps(cmd_list)
         repo_str = str(repo_path)
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._conn.execute(
-                """
-                INSERT INTO runs (
-                    run_id, repo_path, ref, resolved_sha, mode, command_json,
-                    status, exit_code, timed_out, duration_ms, policy_approved,
-                    patch_sha256, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, ?, ?)
-                """,
-                (
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO runs (
+                        run_id, repo_path, ref, resolved_sha, mode, command_json,
+                        status, exit_code, timed_out, duration_ms, policy_approved,
+                        patch_sha256, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        safe_run_id,
+                        repo_str,
+                        ref,
+                        resolved_sha,
+                        mode,
+                        cmd_json,
+                        RunStatus.CREATED.value,
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_event_in_tx(
                     safe_run_id,
-                    repo_str,
-                    ref,
-                    resolved_sha,
-                    mode,
-                    cmd_json,
-                    RunStatus.CREATED.value,
-                    now,
-                    now,
-                ),
-            )
-            self._insert_event_in_tx(
-                safe_run_id,
-                stage="lifecycle",
-                event_type="run_created",
-                payload={"status": RunStatus.CREATED.value, "mode": mode, "ref": ref},
-                created_at=now,
-            )
-            self._conn.execute("COMMIT")
-        except sqlite3.IntegrityError as exc:
-            self._conn.execute("ROLLBACK")
-            raise LedgerError(f"Failed to create run {safe_run_id!r}: {exc}") from exc
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
+                    stage="lifecycle",
+                    event_type="run_created",
+                    payload={"status": RunStatus.CREATED.value, "mode": mode, "ref": ref},
+                    created_at=now,
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                self._conn.execute("ROLLBACK")
+                raise LedgerError(f"Failed to create run {safe_run_id!r}: {exc}") from exc
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
-        self._secure_db_files()
-        return self.get_run(safe_run_id)
+            self._secure_db_files()
+            return self.get_run(safe_run_id)
 
     def transition_status(
         self,
@@ -541,75 +547,76 @@ class RunLedger:
             raise LedgerTransitionError(f"Unknown run status: {new_status!r}") from exc
 
         now = _utc_now_iso()
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = self._conn.execute(
-                "SELECT * FROM runs WHERE run_id = ?",
-                (safe_run_id,),
-            ).fetchone()
-            if row is None:
-                raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
-            current_status = RunStatus(row["status"])
-            allowed = VALID_TRANSITIONS[current_status]
-            if target_status not in allowed:
-                raise LedgerTransitionError(
-                    f"Invalid transition for {safe_run_id!r}: {current_status.value} -> {target_status.value}"
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM runs WHERE run_id = ?",
+                    (safe_run_id,),
+                ).fetchone()
+                if row is None:
+                    raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+                current_status = RunStatus(row["status"])
+                allowed = VALID_TRANSITIONS[current_status]
+                if target_status not in allowed:
+                    raise LedgerTransitionError(
+                        f"Invalid transition for {safe_run_id!r}: {current_status.value} -> {target_status.value}"
+                    )
+
+                next_exit_code = row["exit_code"] if exit_code is None else exit_code
+                next_timed_out = row["timed_out"] if timed_out is None else int(bool(timed_out))
+                next_duration_ms = row["duration_ms"] if duration_ms is None else duration_ms
+                next_policy_approved = (
+                    row["policy_approved"] if policy_approved is None else int(bool(policy_approved))
                 )
+                next_patch_sha256 = row["patch_sha256"] if patch_sha256 is None else patch_sha256
 
-            next_exit_code = row["exit_code"] if exit_code is None else exit_code
-            next_timed_out = row["timed_out"] if timed_out is None else int(bool(timed_out))
-            next_duration_ms = row["duration_ms"] if duration_ms is None else duration_ms
-            next_policy_approved = (
-                row["policy_approved"] if policy_approved is None else int(bool(policy_approved))
-            )
-            next_patch_sha256 = row["patch_sha256"] if patch_sha256 is None else patch_sha256
+                if target_status is RunStatus.POLICY_REJECTED and next_patch_sha256 is not None:
+                    raise LedgerError("POLICY_REJECTED run must not record patch_sha256.")
 
-            if target_status is RunStatus.POLICY_REJECTED and next_patch_sha256 is not None:
-                raise LedgerError("POLICY_REJECTED run must not record patch_sha256.")
-
-            self._conn.execute(
-                """
-                UPDATE runs
-                SET status = ?,
-                    exit_code = ?,
-                    timed_out = ?,
-                    duration_ms = ?,
-                    policy_approved = ?,
-                    patch_sha256 = ?,
-                    updated_at = ?
-                WHERE run_id = ?
-                """,
-                (
-                    target_status.value,
-                    next_exit_code,
-                    next_timed_out,
-                    next_duration_ms,
-                    next_policy_approved,
-                    next_patch_sha256,
-                    now,
+                self._conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?,
+                        exit_code = ?,
+                        timed_out = ?,
+                        duration_ms = ?,
+                        policy_approved = ?,
+                        patch_sha256 = ?,
+                        updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        target_status.value,
+                        next_exit_code,
+                        next_timed_out,
+                        next_duration_ms,
+                        next_policy_approved,
+                        next_patch_sha256,
+                        now,
+                        safe_run_id,
+                    ),
+                )
+                evt_payload: dict[str, Any] = {
+                    "from_status": current_status.value,
+                    "to_status": target_status.value,
+                }
+                if payload:
+                    evt_payload.update(payload)
+                self._insert_event_in_tx(
                     safe_run_id,
-                ),
-            )
-            evt_payload: dict[str, Any] = {
-                "from_status": current_status.value,
-                "to_status": target_status.value,
-            }
-            if payload:
-                evt_payload.update(payload)
-            self._insert_event_in_tx(
-                safe_run_id,
-                stage=stage,
-                event_type=event_type or f"status_{target_status.value.lower()}",
-                payload=evt_payload,
-                created_at=now,
-            )
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
+                    stage=stage,
+                    event_type=event_type or f"status_{target_status.value.lower()}",
+                    payload=evt_payload,
+                    created_at=now,
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
-        self._secure_db_files()
-        return self.get_run(safe_run_id)
+            self._secure_db_files()
+            return self.get_run(safe_run_id)
 
     def append_event(
         self,
@@ -621,21 +628,22 @@ class RunLedger:
         """Append an immutable audit event for an existing run."""
         safe_run_id = _validate_run_id(run_id)
         now = _utc_now_iso()
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            exists = self._conn.execute(
-                "SELECT 1 FROM runs WHERE run_id = ?",
-                (safe_run_id,),
-            ).fetchone()
-            if exists is None:
-                raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
-            record = self._insert_event_in_tx(safe_run_id, stage, event_type, payload, now)
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-        self._secure_db_files()
-        return record
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                exists = self._conn.execute(
+                    "SELECT 1 FROM runs WHERE run_id = ?",
+                    (safe_run_id,),
+                ).fetchone()
+                if exists is None:
+                    raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+                record = self._insert_event_in_tx(safe_run_id, stage, event_type, payload, now)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._secure_db_files()
+            return record
 
     def store_artifact(
         self,
@@ -648,90 +656,96 @@ class RunLedger:
         safe_run_id = _validate_run_id(run_id)
         safe_filename = _validate_artifact_filename(filename)
 
-        row = self._conn.execute(
-            "SELECT policy_approved FROM runs WHERE run_id = ?",
-            (safe_run_id,),
-        ).fetchone()
-        if row is None:
-            raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
-        if kind == "fix_patch" and row["policy_approved"] != 1:
-            raise LedgerError(
-                f"Refusing to store fix_patch artifact for unapproved run {safe_run_id!r}."
-            )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT policy_approved FROM runs WHERE run_id = ?",
+                (safe_run_id,),
+            ).fetchone()
+            if row is None:
+                raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+            if kind == "fix_patch" and row["policy_approved"] != 1:
+                raise LedgerError(
+                    f"Refusing to store fix_patch artifact for unapproved run {safe_run_id!r}."
+                )
 
-        run_art_dir = self.artifact_dir / safe_run_id
-        _ensure_private_dir(self.artifact_dir)
-        target, digest, size_bytes = write_private_file(run_art_dir, safe_filename, content)
-        now = _utc_now_iso()
+            run_art_dir = self.artifact_dir / safe_run_id
+            _ensure_private_dir(self.artifact_dir)
+            target, digest, size_bytes = write_private_file(run_art_dir, safe_filename, content)
+            now = _utc_now_iso()
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._conn.execute(
-                """
-                INSERT INTO artifacts (run_id, kind, path, sha256, size_bytes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (safe_run_id, kind, str(target), digest, size_bytes, now),
-            )
-            self._insert_event_in_tx(
-                safe_run_id,
-                stage="artifacts",
-                event_type="artifact_stored",
-                payload={"kind": kind, "sha256": digest, "size_bytes": size_bytes},
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO artifacts (run_id, kind, path, sha256, size_bytes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (safe_run_id, kind, str(target), digest, size_bytes, now),
+                )
+                self._insert_event_in_tx(
+                    safe_run_id,
+                    stage="artifacts",
+                    event_type="artifact_stored",
+                    payload={"kind": kind, "sha256": digest, "size_bytes": size_bytes},
+                    created_at=now,
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._secure_db_files()
+            return ArtifactRecord(
+                run_id=safe_run_id,
+                kind=kind,
+                path=str(target),
+                sha256=digest,
+                size_bytes=size_bytes,
                 created_at=now,
             )
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-
-        self._secure_db_files()
-        return ArtifactRecord(
-            run_id=safe_run_id,
-            kind=kind,
-            path=str(target),
-            sha256=digest,
-            size_bytes=size_bytes,
-            created_at=now,
-        )
 
     def get_run(self, run_id: str) -> RunRecord:
         safe_run_id = _validate_run_id(run_id)
-        row = self._conn.execute(
-            "SELECT * FROM runs WHERE run_id = ?",
-            (safe_run_id,),
-        ).fetchone()
-        if row is None:
-            raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
-        return _row_to_run(row)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?",
+                (safe_run_id,),
+            ).fetchone()
+            if row is None:
+                raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+            return _row_to_run(row)
 
     def list_runs(self, limit: int = 20) -> list[RunRecord]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise LedgerError(f"limit must be an integer >= 1, got {limit!r}")
-        rows = self._conn.execute(
-            "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [_row_to_run(row) for row in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_row_to_run(row) for row in rows]
 
     def get_events(self, run_id: str) -> list[EventRecord]:
         safe_run_id = _validate_run_id(run_id)
-        rows = self._conn.execute(
-            "SELECT * FROM events WHERE run_id = ? ORDER BY seq ASC",
-            (safe_run_id,),
-        ).fetchall()
-        return [_row_to_event(row) for row in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE run_id = ? ORDER BY seq ASC",
+                (safe_run_id,),
+            ).fetchall()
+            return [_row_to_event(row) for row in rows]
 
     def get_artifacts(self, run_id: str) -> list[ArtifactRecord]:
         safe_run_id = _validate_run_id(run_id)
-        rows = self._conn.execute(
-            "SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC, kind ASC",
-            (safe_run_id,),
-        ).fetchall()
-        return [_row_to_artifact(row) for row in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC, kind ASC",
+                (safe_run_id,),
+            ).fetchall()
+            return [_row_to_artifact(row) for row in rows]
 
     def inspect_run(self, run_id: str) -> RunInspection:
-        run = self.get_run(run_id)
-        events = tuple(self.get_events(run.run_id))
-        artifacts = tuple(self.get_artifacts(run.run_id))
-        return RunInspection(run=run, events=events, artifacts=artifacts)
+        with self._lock:
+            run = self.get_run(run_id)
+            events = tuple(self.get_events(run.run_id))
+            artifacts = tuple(self.get_artifacts(run.run_id))
+            return RunInspection(run=run, events=events, artifacts=artifacts)
