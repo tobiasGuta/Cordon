@@ -1,5 +1,34 @@
 """Cordon: model-agnostic, kernel-isolated execution harness for Linux."""
 
+from cordon.ledger import (
+    VALID_TRANSITIONS,
+    ArtifactRecord,
+    EventRecord,
+    LedgerError,
+    LedgerNotFoundError,
+    LedgerTransitionError,
+    RunInspection,
+    RunLedger,
+    RunRecord,
+    RunStatus,
+    default_ledger_path,
+    generate_run_id,
+)
+from cordon.policy import (
+    DEFAULT_BLOCKED_PATH_GLOBS,
+    DEFAULT_MAX_DIFF_LINES,
+    DEFAULT_MAX_FILES_CHANGED,
+    DEFAULT_MAX_PATCH_BYTES,
+    POLICY_REJECTED_EXIT_CODE,
+    DiffStats,
+    PolicyConfig,
+    PolicyConfigError,
+    PolicyError,
+    PolicyResult,
+    PolicyViolation,
+    extract_and_evaluate_patch,
+    scan_patch_secrets,
+)
 from cordon.sandbox import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TASKS_MAX,
@@ -16,9 +45,30 @@ from cordon.sandbox import (
 from cordon.worktree import WorktreeError, WorktreeHandle, ephemeral_worktree
 
 __all__ = [
+    "DEFAULT_BLOCKED_PATH_GLOBS",
+    "DEFAULT_MAX_DIFF_LINES",
+    "DEFAULT_MAX_FILES_CHANGED",
     "DEFAULT_MAX_OUTPUT_BYTES",
+    "DEFAULT_MAX_PATCH_BYTES",
     "DEFAULT_TASKS_MAX",
+    "POLICY_REJECTED_EXIT_CODE",
+    "VALID_TRANSITIONS",
+    "ArtifactRecord",
+    "DiffStats",
+    "EventRecord",
+    "LedgerError",
+    "LedgerNotFoundError",
+    "LedgerTransitionError",
+    "PolicyConfig",
+    "PolicyConfigError",
+    "PolicyError",
+    "PolicyResult",
+    "PolicyViolation",
     "ResourceLimits",
+    "RunInspection",
+    "RunLedger",
+    "RunRecord",
+    "RunStatus",
     "SandboxConfig",
     "SandboxConfigError",
     "SandboxError",
@@ -29,8 +79,12 @@ __all__ = [
     "WorktreeHandle",
     "__version__",
     "build_sandbox_argv",
+    "default_ledger_path",
     "ephemeral_worktree",
+    "extract_and_evaluate_patch",
+    "generate_run_id",
     "run_in_sandbox",
+    "scan_patch_secrets",
 ]
 
 __version__ = "0.1.0"

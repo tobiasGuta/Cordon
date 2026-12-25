@@ -1,0 +1,737 @@
+"""SQLite WAL run ledger and isolated per-run artifact store."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ARTIFACT_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_BUSY_TIMEOUT_MS = 5000
+
+
+class LedgerError(Exception):
+    """Base exception for run ledger and artifact store errors."""
+
+
+class LedgerNotFoundError(LedgerError):
+    """Raised when a ledger database or requested run ID does not exist."""
+
+
+class LedgerTransitionError(LedgerError):
+    """Raised when an invalid run status transition is attempted."""
+
+
+class RunStatus(StrEnum):
+    """Lifecycle states for a single Cordon run."""
+
+    CREATED = "CREATED"
+    RUNNING = "RUNNING"
+    SANDBOX_DONE = "SANDBOX_DONE"
+    POLICY_PASSED = "POLICY_PASSED"
+    POLICY_REJECTED = "POLICY_REJECTED"
+    FAILED = "FAILED"
+    TIMED_OUT = "TIMED_OUT"
+
+
+VALID_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
+    RunStatus.CREATED: frozenset({RunStatus.RUNNING, RunStatus.FAILED}),
+    RunStatus.RUNNING: frozenset({RunStatus.SANDBOX_DONE, RunStatus.TIMED_OUT, RunStatus.FAILED}),
+    RunStatus.SANDBOX_DONE: frozenset(
+        {RunStatus.POLICY_PASSED, RunStatus.POLICY_REJECTED, RunStatus.FAILED}
+    ),
+    RunStatus.POLICY_PASSED: frozenset(),
+    RunStatus.POLICY_REJECTED: frozenset(),
+    RunStatus.FAILED: frozenset(),
+    RunStatus.TIMED_OUT: frozenset(),
+}
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    repo_path TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    resolved_sha TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    command_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'CREATED',
+            'RUNNING',
+            'SANDBOX_DONE',
+            'POLICY_PASSED',
+            'POLICY_REJECTED',
+            'FAILED',
+            'TIMED_OUT'
+        )
+    ),
+    exit_code INTEGER,
+    timed_out INTEGER NOT NULL DEFAULT 0 CHECK (timed_out IN (0, 1)),
+    duration_ms INTEGER,
+    policy_approved INTEGER CHECK (policy_approved IS NULL OR policy_approved IN (0, 1)),
+    patch_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq),
+    FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, kind),
+    FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE RESTRICT
+);
+
+CREATE TRIGGER IF NOT EXISTS events_no_update
+BEFORE UPDATE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events table is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS events_no_delete
+BEFORE DELETE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events table is append-only');
+END;
+"""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def generate_run_id() -> str:
+    """Generate a sortable, filesystem-safe unique run identifier."""
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return f"cordon-{ts}-{uuid.uuid4().hex[:8]}"
+
+
+def default_ledger_path() -> Path:
+    """Return the default SQLite ledger path under XDG_STATE_HOME."""
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg_state) if xdg_state else Path.home() / ".local" / "state"
+    return base / "cordon" / "ledger.sqlite3"
+
+
+def _validate_run_id(run_id: str) -> str:
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id) or run_id in (".", ".."):
+        raise LedgerError(f"Invalid run_id: {run_id!r}")
+    return run_id
+
+
+def _validate_artifact_filename(filename: str) -> str:
+    if (
+        not isinstance(filename, str)
+        or not _ARTIFACT_FILENAME_RE.fullmatch(filename)
+        or filename in (".", "..")
+    ):
+        raise LedgerError(f"Invalid artifact filename: {filename!r}")
+    return filename
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create missing directories along `path` with mode 0o700 without chmodding pre-existing parents."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        d.mkdir(mode=0o700, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def _chmod_if_exists(path: Path, mode: int) -> None:
+    try:
+        if os.path.lexists(path) and not path.is_symlink():
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def write_private_file(directory: Path, filename: str, content: bytes | str) -> tuple[Path, str, int]:
+    """Atomically write a 0o600 file inside a 0o700 directory, returning (path, sha256, size_bytes)."""
+    safe_name = _validate_artifact_filename(filename)
+    _ensure_private_dir(directory)
+    _chmod_if_exists(directory, 0o700)
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    digest = hashlib.sha256(data).hexdigest()
+    target = directory / safe_name
+    tmp_path = directory / f".{safe_name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _chmod_if_exists(target, 0o600)
+    return target, digest, len(data)
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    """Snapshot of a row in the `runs` table."""
+
+    run_id: str
+    repo_path: str
+    ref: str
+    resolved_sha: str
+    mode: str
+    command: tuple[str, ...]
+    status: RunStatus
+    exit_code: int | None
+    timed_out: bool
+    duration_ms: int | None
+    policy_approved: bool | None
+    patch_sha256: str | None
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "repo_path": self.repo_path,
+            "ref": self.ref,
+            "resolved_sha": self.resolved_sha,
+            "mode": self.mode,
+            "command": list(self.command),
+            "status": self.status.value,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "duration_ms": self.duration_ms,
+            "policy_approved": self.policy_approved,
+            "patch_sha256": self.patch_sha256,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
+class EventRecord:
+    """Snapshot of a row in the append-only `events` table."""
+
+    run_id: str
+    seq: int
+    stage: str
+    event_type: str
+    payload: dict[str, Any]
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "seq": self.seq,
+            "stage": self.stage,
+            "event_type": self.event_type,
+            "payload": self.payload,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class ArtifactRecord:
+    """Snapshot of a row in the `artifacts` table."""
+
+    run_id: str
+    kind: str
+    path: str
+    sha256: str
+    size_bytes: int
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "kind": self.kind,
+            "path": self.path,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class RunInspection:
+    """Full ledger view of a run including audit events and artifacts."""
+
+    run: RunRecord
+    events: tuple[EventRecord, ...]
+    artifacts: tuple[ArtifactRecord, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run": self.run.to_dict(),
+            "events": [e.to_dict() for e in self.events],
+            "artifacts": [a.to_dict() for a in self.artifacts],
+        }
+
+
+def _row_to_run(row: sqlite3.Row) -> RunRecord:
+    cmd_data = json.loads(row["command_json"])
+    if not isinstance(cmd_data, list):
+        cmd_tuple: tuple[str, ...] = ()
+    else:
+        cmd_tuple = tuple(str(x) for x in cmd_data)
+    pa = row["policy_approved"]
+    return RunRecord(
+        run_id=row["run_id"],
+        repo_path=row["repo_path"],
+        ref=row["ref"],
+        resolved_sha=row["resolved_sha"],
+        mode=row["mode"],
+        command=cmd_tuple,
+        status=RunStatus(row["status"]),
+        exit_code=row["exit_code"],
+        timed_out=bool(row["timed_out"]),
+        duration_ms=row["duration_ms"],
+        policy_approved=None if pa is None else bool(pa),
+        patch_sha256=row["patch_sha256"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_event(row: sqlite3.Row) -> EventRecord:
+    payload = json.loads(row["payload_json"])
+    if not isinstance(payload, dict):
+        payload = {"value": payload}
+    return EventRecord(
+        run_id=row["run_id"],
+        seq=row["seq"],
+        stage=row["stage"],
+        event_type=row["event_type"],
+        payload=payload,
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_artifact(row: sqlite3.Row) -> ArtifactRecord:
+    return ArtifactRecord(
+        run_id=row["run_id"],
+        kind=row["kind"],
+        path=row["path"],
+        sha256=row["sha256"],
+        size_bytes=row["size_bytes"],
+        created_at=row["created_at"],
+    )
+
+
+class RunLedger:
+    """SQLite WAL run ledger enforcing state transitions, append-only events, and 0o600 artifacts."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        artifact_dir: Path | str | None = None,
+        *,
+        create: bool = True,
+    ) -> None:
+        self.db_path = Path(db_path).expanduser().resolve()
+        self.artifact_dir = (
+            Path(artifact_dir).expanduser().resolve()
+            if artifact_dir is not None
+            else self.db_path.parent / "artifacts"
+        )
+        if not create and not self.db_path.is_file():
+            raise LedgerNotFoundError(f"Ledger database does not exist: {self.db_path}")
+
+        if create:
+            _ensure_private_dir(self.db_path.parent)
+            _ensure_private_dir(self.artifact_dir)
+
+        try:
+            self._conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=_BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,
+            )
+        except sqlite3.Error as exc:
+            raise LedgerError(f"Failed to open ledger database {self.db_path}: {exc}") from exc
+
+        self._conn.row_factory = sqlite3.Row
+        try:
+            self._configure_pragmas()
+            if create:
+                self._init_schema()
+                self._secure_db_files()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _configure_pragmas(self) -> None:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cur.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(_SCHEMA_SQL)
+
+    def _secure_db_files(self) -> None:
+        _chmod_if_exists(self.db_path, 0o600)
+        _chmod_if_exists(Path(f"{self.db_path}-wal"), 0o600)
+        _chmod_if_exists(Path(f"{self.db_path}-shm"), 0o600)
+
+    def journal_mode(self) -> str:
+        """Return the active SQLite journal_mode (lowercase)."""
+        row = self._conn.execute("PRAGMA journal_mode").fetchone()
+        return str(row[0]).lower() if row is not None else ""
+
+    def close(self) -> None:
+        self._secure_db_files()
+        self._conn.close()
+
+    def __enter__(self) -> RunLedger:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _next_seq(self, run_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return int(row["next_seq"]) if row is not None else 1
+
+    def _insert_event_in_tx(
+        self,
+        run_id: str,
+        stage: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None,
+        created_at: str,
+    ) -> EventRecord:
+        seq = self._next_seq(run_id)
+        payload_dict = dict(payload) if payload is not None else {}
+        payload_json = json.dumps(payload_dict, sort_keys=True)
+        self._conn.execute(
+            """
+            INSERT INTO events (run_id, seq, stage, event_type, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, seq, stage, event_type, payload_json, created_at),
+        )
+        return EventRecord(
+            run_id=run_id,
+            seq=seq,
+            stage=stage,
+            event_type=event_type,
+            payload=payload_dict,
+            created_at=created_at,
+        )
+
+    def create_run(
+        self,
+        *,
+        run_id: str,
+        repo_path: str | Path,
+        ref: str,
+        resolved_sha: str,
+        mode: str,
+        command: Sequence[str],
+    ) -> RunRecord:
+        """Create a new run in status CREATED with an initial audit event."""
+        safe_run_id = _validate_run_id(run_id)
+        now = _utc_now_iso()
+        cmd_list = [str(x) for x in command]
+        cmd_json = json.dumps(cmd_list)
+        repo_str = str(repo_path)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, repo_path, ref, resolved_sha, mode, command_json,
+                    status, exit_code, timed_out, duration_ms, policy_approved,
+                    patch_sha256, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, ?, ?)
+                """,
+                (
+                    safe_run_id,
+                    repo_str,
+                    ref,
+                    resolved_sha,
+                    mode,
+                    cmd_json,
+                    RunStatus.CREATED.value,
+                    now,
+                    now,
+                ),
+            )
+            self._insert_event_in_tx(
+                safe_run_id,
+                stage="lifecycle",
+                event_type="run_created",
+                payload={"status": RunStatus.CREATED.value, "mode": mode, "ref": ref},
+                created_at=now,
+            )
+            self._conn.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            self._conn.execute("ROLLBACK")
+            raise LedgerError(f"Failed to create run {safe_run_id!r}: {exc}") from exc
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        self._secure_db_files()
+        return self.get_run(safe_run_id)
+
+    def transition_status(
+        self,
+        run_id: str,
+        new_status: RunStatus | str,
+        *,
+        exit_code: int | None = None,
+        timed_out: bool | None = None,
+        duration_ms: int | None = None,
+        policy_approved: bool | None = None,
+        patch_sha256: str | None = None,
+        stage: str = "lifecycle",
+        event_type: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> RunRecord:
+        """Atomically transition a run's status if allowed by VALID_TRANSITIONS."""
+        safe_run_id = _validate_run_id(run_id)
+        try:
+            target_status = new_status if isinstance(new_status, RunStatus) else RunStatus(new_status)
+        except ValueError as exc:
+            raise LedgerTransitionError(f"Unknown run status: {new_status!r}") from exc
+
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?",
+                (safe_run_id,),
+            ).fetchone()
+            if row is None:
+                raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+            current_status = RunStatus(row["status"])
+            allowed = VALID_TRANSITIONS[current_status]
+            if target_status not in allowed:
+                raise LedgerTransitionError(
+                    f"Invalid transition for {safe_run_id!r}: {current_status.value} -> {target_status.value}"
+                )
+
+            next_exit_code = row["exit_code"] if exit_code is None else exit_code
+            next_timed_out = row["timed_out"] if timed_out is None else int(bool(timed_out))
+            next_duration_ms = row["duration_ms"] if duration_ms is None else duration_ms
+            next_policy_approved = (
+                row["policy_approved"] if policy_approved is None else int(bool(policy_approved))
+            )
+            next_patch_sha256 = row["patch_sha256"] if patch_sha256 is None else patch_sha256
+
+            if target_status is RunStatus.POLICY_REJECTED and next_patch_sha256 is not None:
+                raise LedgerError("POLICY_REJECTED run must not record patch_sha256.")
+
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET status = ?,
+                    exit_code = ?,
+                    timed_out = ?,
+                    duration_ms = ?,
+                    policy_approved = ?,
+                    patch_sha256 = ?,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    target_status.value,
+                    next_exit_code,
+                    next_timed_out,
+                    next_duration_ms,
+                    next_policy_approved,
+                    next_patch_sha256,
+                    now,
+                    safe_run_id,
+                ),
+            )
+            evt_payload: dict[str, Any] = {
+                "from_status": current_status.value,
+                "to_status": target_status.value,
+            }
+            if payload:
+                evt_payload.update(payload)
+            self._insert_event_in_tx(
+                safe_run_id,
+                stage=stage,
+                event_type=event_type or f"status_{target_status.value.lower()}",
+                payload=evt_payload,
+                created_at=now,
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        self._secure_db_files()
+        return self.get_run(safe_run_id)
+
+    def append_event(
+        self,
+        run_id: str,
+        stage: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+    ) -> EventRecord:
+        """Append an immutable audit event for an existing run."""
+        safe_run_id = _validate_run_id(run_id)
+        now = _utc_now_iso()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            exists = self._conn.execute(
+                "SELECT 1 FROM runs WHERE run_id = ?",
+                (safe_run_id,),
+            ).fetchone()
+            if exists is None:
+                raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+            record = self._insert_event_in_tx(safe_run_id, stage, event_type, payload, now)
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._secure_db_files()
+        return record
+
+    def store_artifact(
+        self,
+        run_id: str,
+        kind: str,
+        filename: str,
+        content: bytes | str,
+    ) -> ArtifactRecord:
+        """Persist a 0o600 artifact inside <artifact_dir>/<run_id> and record its SHA-256."""
+        safe_run_id = _validate_run_id(run_id)
+        safe_filename = _validate_artifact_filename(filename)
+
+        row = self._conn.execute(
+            "SELECT policy_approved FROM runs WHERE run_id = ?",
+            (safe_run_id,),
+        ).fetchone()
+        if row is None:
+            raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+        if kind == "fix_patch" and row["policy_approved"] != 1:
+            raise LedgerError(
+                f"Refusing to store fix_patch artifact for unapproved run {safe_run_id!r}."
+            )
+
+        run_art_dir = self.artifact_dir / safe_run_id
+        _ensure_private_dir(self.artifact_dir)
+        target, digest, size_bytes = write_private_file(run_art_dir, safe_filename, content)
+        now = _utc_now_iso()
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO artifacts (run_id, kind, path, sha256, size_bytes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (safe_run_id, kind, str(target), digest, size_bytes, now),
+            )
+            self._insert_event_in_tx(
+                safe_run_id,
+                stage="artifacts",
+                event_type="artifact_stored",
+                payload={"kind": kind, "sha256": digest, "size_bytes": size_bytes},
+                created_at=now,
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        self._secure_db_files()
+        return ArtifactRecord(
+            run_id=safe_run_id,
+            kind=kind,
+            path=str(target),
+            sha256=digest,
+            size_bytes=size_bytes,
+            created_at=now,
+        )
+
+    def get_run(self, run_id: str) -> RunRecord:
+        safe_run_id = _validate_run_id(run_id)
+        row = self._conn.execute(
+            "SELECT * FROM runs WHERE run_id = ?",
+            (safe_run_id,),
+        ).fetchone()
+        if row is None:
+            raise LedgerNotFoundError(f"Run not found: {safe_run_id!r}")
+        return _row_to_run(row)
+
+    def list_runs(self, limit: int = 20) -> list[RunRecord]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise LedgerError(f"limit must be an integer >= 1, got {limit!r}")
+        rows = self._conn.execute(
+            "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_row_to_run(row) for row in rows]
+
+    def get_events(self, run_id: str) -> list[EventRecord]:
+        safe_run_id = _validate_run_id(run_id)
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE run_id = ? ORDER BY seq ASC",
+            (safe_run_id,),
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
+
+    def get_artifacts(self, run_id: str) -> list[ArtifactRecord]:
+        safe_run_id = _validate_run_id(run_id)
+        rows = self._conn.execute(
+            "SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC, kind ASC",
+            (safe_run_id,),
+        ).fetchall()
+        return [_row_to_artifact(row) for row in rows]
+
+    def inspect_run(self, run_id: str) -> RunInspection:
+        run = self.get_run(run_id)
+        events = tuple(self.get_events(run.run_id))
+        artifacts = tuple(self.get_artifacts(run.run_id))
+        return RunInspection(run=run, events=events, artifacts=artifacts)
