@@ -40,8 +40,10 @@ from cordon.sandbox import (
     DEFAULT_TASKS_MAX,
     ResourceLimits,
     SandboxConfig,
+    SandboxConfigError,
     SandboxError,
     SandboxMode,
+    SandboxResult,
     _system_mount_args,
     _systemd_host_env,
     run_in_sandbox,
@@ -267,6 +269,103 @@ def _build_parser() -> argparse.ArgumentParser:
         "cmd",
         nargs=argparse.REMAINDER,
         help="Command to run inside the sandbox (precede with '--').",
+    )
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run the reference stdlib worker inside an ephemeral worktree and kernel sandbox.",
+    )
+    run_parser.add_argument("--repo", required=True, help="Path to local Git repository.")
+    run_parser.add_argument("--ref", default="HEAD", help="Git ref or commit SHA (default: HEAD).")
+    run_parser.add_argument(
+        "--mode",
+        required=True,
+        choices=("ro", "rw"),
+        help="Workspace mount mode (ro or rw).",
+    )
+    run_parser.add_argument("--task", required=True, help="Task objective for the worker.")
+    run_parser.add_argument(
+        "--proxy-config",
+        required=True,
+        help="Path to TOML host LLM proxy configuration file.",
+    )
+    run_parser.add_argument(
+        "--route",
+        required=True,
+        help="Allowlisted proxy route prefix (e.g., /gemini).",
+    )
+    run_parser.add_argument(
+        "--model",
+        required=True,
+        help="Model identifier sent to the OpenAI-compatible /chat/completions endpoint.",
+    )
+    run_parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=12,
+        help="Maximum LLM tool-calling turns (default: 12).",
+    )
+    run_parser.add_argument(
+        "--verify-cmd-json",
+        default=None,
+        help="JSON array of argv strings for optional rw verification command.",
+    )
+    run_parser.add_argument(
+        "--verify-arg",
+        action="append",
+        default=[],
+        help="Single argv entry for optional rw verification command (repeatable).",
+    )
+    run_parser.add_argument(
+        "--system-prompt",
+        default=None,
+        help="Optional override for the worker system prompt.",
+    )
+    run_parser.add_argument(
+        "--policy",
+        default=None,
+        help="Path to TOML policy configuration file (rw mode only).",
+    )
+    run_parser.add_argument(
+        "--allow-path",
+        action="append",
+        default=[],
+        help="Allowed relative path or glob override (repeatable; rw mode only).",
+    )
+    run_parser.add_argument(
+        "--ledger",
+        default=None,
+        help="Path to SQLite WAL run ledger database.",
+    )
+    run_parser.add_argument(
+        "--artifact-dir",
+        default=None,
+        help="Directory for per-run artifacts (defaults to <ledger_dir>/artifacts when --ledger is set).",
+    )
+    run_parser.add_argument("--memory-max", default="512M", help="cgroup MemoryMax (default: 512M).")
+    run_parser.add_argument("--cpu-quota", default="100%", help="cgroup CPUQuota (default: 100%%).")
+    run_parser.add_argument(
+        "--tasks-max",
+        type=int,
+        default=DEFAULT_TASKS_MAX,
+        help=f"cgroup TasksMax (default: {DEFAULT_TASKS_MAX}).",
+    )
+    run_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Hard wall-clock timeout in seconds (default: 120.0).",
+    )
+    run_parser.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        help=f"Max captured bytes per stdout/stderr stream (default: {DEFAULT_MAX_OUTPUT_BYTES}).",
+    )
+    run_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured run summary as JSON.",
     )
 
     runs_parser = subparsers.add_parser(
@@ -618,6 +717,473 @@ def _cmd_exec(args: argparse.Namespace) -> int:
             ledger.close()
 
 
+def _parse_run_verify_cmd(args: argparse.Namespace) -> list[str] | None:
+    if args.verify_cmd_json is not None and args.verify_arg:
+        raise SandboxConfigError("Specify either --verify-cmd-json or --verify-arg, not both.")
+    cmd: list[str] | None = None
+    if args.verify_cmd_json is not None:
+        try:
+            parsed = json.loads(args.verify_cmd_json)
+        except json.JSONDecodeError as exc:
+            raise SandboxConfigError(f"Invalid --verify-cmd-json: {exc}") from exc
+        if not isinstance(parsed, list) or not parsed:
+            raise SandboxConfigError("--verify-cmd-json must be a non-empty JSON array of strings.")
+        cmd = []
+        for item in parsed:
+            if not isinstance(item, str) or not item or "\x00" in item:
+                raise SandboxConfigError(f"Invalid entry in --verify-cmd-json: {item!r}")
+            cmd.append(item)
+    elif args.verify_arg:
+        cmd = []
+        for item in args.verify_arg:
+            if not isinstance(item, str) or not item or "\x00" in item:
+                raise SandboxConfigError(f"Invalid entry in --verify-arg: {item!r}")
+            cmd.append(item)
+    if cmd is not None and args.mode != "rw":
+        raise SandboxConfigError("Verification command is only supported in --mode rw.")
+    return cmd
+
+
+def _load_run_policy_config(args: argparse.Namespace) -> PolicyConfig | None:
+    if args.mode == "ro":
+        if args.policy is not None:
+            raise PolicyError("--policy requires --mode rw.")
+        if args.allow_path:
+            raise PolicyError("--allow-path requires --mode rw.")
+        return None
+    base = PolicyConfig.from_toml(args.policy) if args.policy is not None else PolicyConfig()
+    if args.allow_path:
+        base = dataclasses.replace(base, allowed_target_files=tuple(args.allow_path))
+    return base
+
+
+def _print_run_summary(
+    *,
+    as_json: bool,
+    run_id: str,
+    mode: str,
+    exit_code: int,
+    result: SandboxResult,
+    policy_report: dict[str, object] | None,
+) -> None:
+    if as_json:
+        payload = {
+            "run_id": run_id,
+            "mode": mode,
+            "exit_code": exit_code,
+            "timed_out": result.timed_out,
+            "duration_ms": result.duration_ms,
+            "worker_result": result.worker_result,
+            "worker_result_error": result.worker_result_error,
+            "policy_report": policy_report,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+
+    print(f"Run:      {run_id}")
+    print(f"Mode:     {mode}")
+    print(f"Exit:     {exit_code} (timed_out={result.timed_out}, duration_ms={result.duration_ms})")
+    wr = result.worker_result
+    if wr is not None:
+        print(f"Worker:   status={wr.get('status')} turns_used={wr.get('turns_used')}")
+        verify = wr.get("verify")
+        if isinstance(verify, dict):
+            print(
+                f"Verify:   passed={verify.get('passed')} "
+                f"exit_code={verify.get('exit_code')} timed_out={verify.get('timed_out')}"
+            )
+        summary = wr.get("summary")
+        if summary:
+            print(f"Summary:  {summary}")
+        findings = wr.get("findings")
+        if isinstance(findings, list) and findings:
+            print(f"Findings: ({len(findings)})")
+            for item in findings:
+                if isinstance(item, dict):
+                    print(f"  - {json.dumps(item, sort_keys=True)}")
+                else:
+                    print(f"  - {item}")
+    elif result.worker_result_error is not None:
+        print(f"Worker:   INVALID result.json ({result.worker_result_error})")
+    else:
+        print("Worker:   missing result.json")
+
+    if policy_report is not None:
+        approved = policy_report.get("approved")
+        sha = policy_report.get("patch_sha256")
+        print(f"Policy:   approved={approved} patch_sha256={sha}")
+        violations = policy_report.get("violations")
+        if isinstance(violations, list) and violations:
+            print(f"Violations ({len(violations)}):")
+            for v in violations:
+                if isinstance(v, dict):
+                    print(f"  - [{v.get('code')}] {v.get('message')}")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    try:
+        if not isinstance(args.task, str) or not args.task.strip() or "\x00" in args.task:
+            raise SandboxConfigError("--task must be a non-empty string without NUL bytes.")
+        if not isinstance(args.model, str) or not args.model.strip() or "\x00" in args.model:
+            raise SandboxConfigError("--model must be a non-empty string without NUL bytes.")
+        if isinstance(args.max_turns, bool) or args.max_turns < 1:
+            raise SandboxConfigError(f"--max-turns must be >= 1, got {args.max_turns!r}")
+        limits = ResourceLimits(
+            memory_max=args.memory_max,
+            memory_swap_max="0",
+            cpu_quota=args.cpu_quota,
+            tasks_max=args.tasks_max,
+            timeout_seconds=args.timeout,
+            max_output_bytes=args.max_output_bytes,
+        )
+        verify_cmd = _parse_run_verify_cmd(args)
+        policy_config = _load_run_policy_config(args)
+        proxy_config = ProxyConfig.from_toml(args.proxy_config)
+        proxy_config.resolve_secrets(os.environ)
+
+        if not isinstance(args.route, str) or not args.route.startswith("/"):
+            raise ProxyConfigError(f"--route must start with '/': {args.route!r}")
+        norm_route = args.route.rstrip("/")
+        if not norm_route:
+            raise ProxyConfigError(f"--route must be a non-root prefix: {args.route!r}")
+        valid_prefixes = {r.path_prefix for r in proxy_config.routes}
+        if norm_route not in valid_prefixes:
+            raise ProxyConfigError(
+                f"Route {norm_route!r} not found in proxy config (available: {sorted(valid_prefixes)})."
+            )
+    except (SandboxError, PolicyError, ProxyError) as exc:
+        print(f"cordon run: {exc}", file=sys.stderr)
+        return 2
+
+    run_id = generate_run_id()
+    worker_cmd = ["/usr/bin/python3", "/cordon/worker.py"]
+    ledger: RunLedger | None = None
+    standalone_artifact_dir: Path | None = None
+    ledger_active_status: RunStatus | None = None
+
+    try:
+        if args.ledger is not None:
+            ledger_path = Path(args.ledger)
+            art_dir = Path(args.artifact_dir) if args.artifact_dir is not None else None
+            ledger = RunLedger(ledger_path, artifact_dir=art_dir, create=True)
+        elif args.artifact_dir is not None:
+            standalone_artifact_dir = Path(args.artifact_dir).expanduser().resolve()
+
+        with ephemeral_worktree(args.repo, ref=args.ref) as wt:
+            if ledger is not None:
+                ledger.create_run(
+                    run_id=run_id,
+                    repo_path=wt.source_repo,
+                    ref=wt.ref,
+                    resolved_sha=wt.commit_sha,
+                    mode=args.mode,
+                    command=worker_cmd,
+                )
+                ledger_active_status = RunStatus.CREATED
+                ledger.transition_status(
+                    run_id,
+                    RunStatus.RUNNING,
+                    stage="sandbox",
+                    event_type="sandbox_started",
+                )
+                ledger_active_status = RunStatus.RUNNING
+
+            task_spec = {
+                "schema_version": "1.0",
+                "run_id": run_id,
+                "mode": args.mode,
+                "repo": {
+                    "ref": wt.ref,
+                    "commit_sha": wt.commit_sha,
+                },
+                "workdir": "/work",
+                "limits": {
+                    "memory_max": limits.memory_max,
+                    "memory_swap_max": limits.memory_swap_max,
+                    "cpu_quota": limits.cpu_quota,
+                    "tasks_max": limits.tasks_max,
+                    "timeout_seconds": limits.timeout_seconds,
+                    "max_output_bytes": limits.max_output_bytes,
+                },
+                "task": {
+                    "objective": args.task,
+                    "route_prefix": norm_route,
+                    "model": args.model.strip(),
+                    "max_turns": args.max_turns,
+                    "verify_cmd": verify_cmd,
+                    "allowed_target_files": (
+                        list(policy_config.allowed_target_files)
+                        if policy_config is not None
+                        else []
+                    ),
+                    "system_prompt": args.system_prompt,
+                },
+            }
+
+            proxy: HostLLMProxy | None = None
+            try:
+                active_ledger = ledger
+
+                def _audit_sink(evt: ProxyAuditEvent) -> None:
+                    if active_ledger is None:
+                        return
+                    try:
+                        active_ledger.append_event(
+                            run_id,
+                            stage="proxy",
+                            event_type=evt.event_type,
+                            payload=evt.to_dict(),
+                        )
+                    except LedgerError:
+                        pass
+
+                proxy = HostLLMProxy(
+                    proxy_config,
+                    audit_callback=_audit_sink,
+                    host_env=os.environ,
+                )
+                handle = proxy.start()
+                config = SandboxConfig(
+                    workdir=wt.worktree_dir,
+                    mode=SandboxMode(args.mode),
+                    limits=limits,
+                    proxy_socket_path=handle.socket_path,
+                    proxy_token=handle.token,
+                    enable_loopback_bridge=True,
+                    task_spec=task_spec,
+                    mount_worker=True,
+                )
+                result = run_in_sandbox(config, worker_cmd)
+            finally:
+                if proxy is not None:
+                    proxy.close()
+
+            _store_artifact_if_configured(
+                ledger=ledger,
+                standalone_artifact_dir=standalone_artifact_dir,
+                run_id=run_id,
+                kind="stdout",
+                filename="stdout.txt",
+                content=result.stdout,
+            )
+            _store_artifact_if_configured(
+                ledger=ledger,
+                standalone_artifact_dir=standalone_artifact_dir,
+                run_id=run_id,
+                kind="stderr",
+                filename="stderr.txt",
+                content=result.stderr,
+            )
+
+            if result.worker_result is not None:
+                if ledger is not None:
+                    ledger.store_worker_result(run_id, result.worker_result)
+                    ledger.append_event(
+                        run_id,
+                        stage="worker",
+                        event_type="worker_result",
+                        payload={
+                            "status": result.worker_result.get("status"),
+                            "turns_used": result.worker_result.get("turns_used"),
+                            "findings_count": len(result.worker_result.get("findings", [])),
+                            "verify": result.worker_result.get("verify"),
+                        },
+                    )
+                elif standalone_artifact_dir is not None:
+                    wr_json = (
+                        json.dumps(result.worker_result, indent=2, sort_keys=True, allow_nan=False)
+                        + "\n"
+                    )
+                    write_private_file(
+                        standalone_artifact_dir / run_id, "worker_result.json", wr_json
+                    )
+            elif result.worker_result_error is not None and ledger is not None:
+                ledger.append_event(
+                    run_id,
+                    stage="worker",
+                    event_type="worker_result_invalid",
+                    payload={"error": result.worker_result_error},
+                )
+
+            if result.timed_out:
+                if ledger is not None:
+                    ledger.transition_status(
+                        run_id,
+                        RunStatus.TIMED_OUT,
+                        exit_code=124,
+                        timed_out=True,
+                        duration_ms=result.duration_ms,
+                        stage="sandbox",
+                        event_type="sandbox_timed_out",
+                    )
+                    ledger_active_status = RunStatus.TIMED_OUT
+                _print_run_summary(
+                    as_json=args.json,
+                    run_id=run_id,
+                    mode=args.mode,
+                    exit_code=124,
+                    result=result,
+                    policy_report=None,
+                )
+                return 124
+
+            if ledger is not None:
+                ledger.transition_status(
+                    run_id,
+                    RunStatus.SANDBOX_DONE,
+                    exit_code=result.exit_code,
+                    timed_out=False,
+                    duration_ms=result.duration_ms,
+                    stage="sandbox",
+                    event_type="sandbox_completed",
+                    payload={
+                        "exit_code": result.exit_code,
+                        "stdout_truncated": result.stdout_truncated,
+                        "stderr_truncated": result.stderr_truncated,
+                    },
+                )
+                ledger_active_status = RunStatus.SANDBOX_DONE
+
+            worker_ok = (
+                result.exit_code == 0
+                and result.worker_result_error is None
+                and result.worker_result is not None
+                and result.worker_result.get("status") == "ok"
+            )
+            if not worker_ok:
+                fail_code = result.exit_code if result.exit_code != 0 else 1
+                if ledger is not None:
+                    ledger.transition_status(
+                        run_id,
+                        RunStatus.FAILED,
+                        stage="worker",
+                        event_type="worker_failed",
+                        payload={
+                            "exit_code": result.exit_code,
+                            "worker_status": (
+                                result.worker_result.get("status")
+                                if result.worker_result is not None
+                                else None
+                            ),
+                            "worker_result_error": result.worker_result_error,
+                        },
+                    )
+                    ledger_active_status = RunStatus.FAILED
+                _print_run_summary(
+                    as_json=args.json,
+                    run_id=run_id,
+                    mode=args.mode,
+                    exit_code=fail_code,
+                    result=result,
+                    policy_report=None,
+                )
+                return fail_code
+
+            if args.mode == "ro":
+                _print_run_summary(
+                    as_json=args.json,
+                    run_id=run_id,
+                    mode=args.mode,
+                    exit_code=0,
+                    result=result,
+                    policy_report=None,
+                )
+                return 0
+
+            assert policy_config is not None
+            policy_result = extract_and_evaluate_patch(wt.worktree_dir, policy_config)
+            report_dict = policy_result.to_report_dict()
+            report_json = json.dumps(report_dict, indent=2, sort_keys=True) + "\n"
+            _store_artifact_if_configured(
+                ledger=ledger,
+                standalone_artifact_dir=standalone_artifact_dir,
+                run_id=run_id,
+                kind="policy_report",
+                filename="policy_report.json",
+                content=report_json,
+            )
+
+            if policy_result.approved:
+                if ledger is not None:
+                    ledger.transition_status(
+                        run_id,
+                        RunStatus.POLICY_PASSED,
+                        policy_approved=True,
+                        patch_sha256=policy_result.patch_sha256,
+                        stage="policy",
+                        event_type="policy_passed",
+                        payload={
+                            "files_changed": policy_result.stats.files_changed,
+                            "total_diff_lines": policy_result.stats.total_diff_lines,
+                            "patch_bytes": policy_result.stats.patch_bytes,
+                            "patch_sha256": policy_result.patch_sha256,
+                        },
+                    )
+                    ledger_active_status = RunStatus.POLICY_PASSED
+                if policy_result.patch:
+                    _store_artifact_if_configured(
+                        ledger=ledger,
+                        standalone_artifact_dir=standalone_artifact_dir,
+                        run_id=run_id,
+                        kind="fix_patch",
+                        filename="fix.patch",
+                        content=policy_result.patch,
+                    )
+                _print_run_summary(
+                    as_json=args.json,
+                    run_id=run_id,
+                    mode=args.mode,
+                    exit_code=0,
+                    result=result,
+                    policy_report=report_dict,
+                )
+                return 0
+
+            redacted_violations = [v.to_dict() for v in policy_result.violations]
+            if ledger is not None:
+                ledger.transition_status(
+                    run_id,
+                    RunStatus.POLICY_REJECTED,
+                    policy_approved=False,
+                    patch_sha256=None,
+                    stage="policy",
+                    event_type="policy_rejected",
+                    payload={"violations": redacted_violations},
+                )
+                ledger_active_status = RunStatus.POLICY_REJECTED
+
+            _print_run_summary(
+                as_json=args.json,
+                run_id=run_id,
+                mode=args.mode,
+                exit_code=POLICY_REJECTED_EXIT_CODE,
+                result=result,
+                policy_report=report_dict,
+            )
+            return POLICY_REJECTED_EXIT_CODE
+    except (WorktreeError, SandboxError, PolicyError, LedgerError, ProxyError) as exc:
+        if ledger is not None and ledger_active_status in (
+            RunStatus.CREATED,
+            RunStatus.RUNNING,
+            RunStatus.SANDBOX_DONE,
+        ):
+            try:
+                ledger.transition_status(
+                    run_id,
+                    RunStatus.FAILED,
+                    stage="host",
+                    event_type="host_error",
+                    payload={"error_type": type(exc).__name__},
+                )
+            except LedgerError:
+                pass
+        print(f"cordon run: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if ledger is not None:
+            ledger.close()
+
+
 def _cmd_runs(args: argparse.Namespace) -> int:
     ledger_path = Path(args.ledger) if args.ledger is not None else default_ledger_path()
     try:
@@ -683,6 +1249,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_doctor()
     if args.subcommand == "exec":
         return _cmd_exec(args)
+    if args.subcommand == "run":
+        return _cmd_run(args)
     if args.subcommand == "runs":
         return _cmd_runs(args)
     if args.subcommand == "inspect":

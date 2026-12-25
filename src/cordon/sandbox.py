@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -16,10 +17,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Literal
+from typing import IO, Any, Literal
 
 DEFAULT_MAX_OUTPUT_BYTES = 1_048_576
 DEFAULT_TASKS_MAX = 64
+MAX_WORKER_RESULT_BYTES = 524_288
+MAX_TASK_SPEC_BYTES = 524_288
+MAX_WORKER_SUMMARY_CHARS = 32_768
+VALID_WORKER_RESULT_STATUSES: frozenset[str] = frozenset({"ok", "error", "blocked", "refused"})
 
 _MEMORY_MAX_RE = re.compile(r"^[1-9][0-9]*[KMGT]?$")
 _MEMORY_SWAP_MAX_RE = re.compile(r"^(0|[1-9][0-9]*[KMGT]?)$")
@@ -35,8 +40,25 @@ _SYSTEM_OPTIONAL_PATHS: tuple[str, ...] = ("/lib", "/lib64", "/bin")
 _RESERVED_PROXY_ENV_KEYS: frozenset[str] = frozenset(
     {"CORDON_PROXY_SOCK", "CORDON_PROXY_TOKEN", "CORDON_PROXY_URL"}
 )
+_RESERVED_TASK_ENV_KEYS: frozenset[str] = frozenset(
+    {"CORDON_WORKDIR", "CORDON_TASK_SPEC", "CORDON_RESULT_PATH"}
+)
+_RESERVED_CORDON_DESTS: frozenset[str] = frozenset(
+    {
+        "/cordon/task.json",
+        "/cordon/out",
+        "/cordon/out/result.json",
+        "/cordon/worker.py",
+        "/cordon/proxy.sock",
+        "/cordon/bridge.py",
+    }
+)
 _SANDBOX_PROXY_SOCK_PATH = "/cordon/proxy.sock"
 _SANDBOX_BRIDGE_PATH = "/cordon/bridge.py"
+_SANDBOX_TASK_SPEC_PATH = "/cordon/task.json"
+_SANDBOX_OUT_DIR = "/cordon/out"
+_SANDBOX_RESULT_PATH = "/cordon/out/result.json"
+_SANDBOX_WORKER_PATH = "/cordon/worker.py"
 _SANDBOX_PYTHON_PATH = "/usr/bin/python3"
 
 
@@ -112,6 +134,8 @@ class SandboxConfig:
     proxy_socket_path: Path | None = None
     proxy_token: str | None = None
     enable_loopback_bridge: bool = True
+    task_spec: Mapping[str, Any] | None = None
+    mount_worker: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, SandboxMode):
@@ -126,6 +150,10 @@ class SandboxConfig:
             raise SandboxConfigError(
                 f"enable_loopback_bridge must be a boolean, got {self.enable_loopback_bridge!r}"
             )
+        if not isinstance(self.mount_worker, bool):
+            raise SandboxConfigError(
+                f"mount_worker must be a boolean, got {self.mount_worker!r}"
+            )
         validated_env: dict[str, str] = {}
         for key, value in self.extra_env.items():
             if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
@@ -133,6 +161,10 @@ class SandboxConfig:
             if key in _RESERVED_PROXY_ENV_KEYS:
                 raise SandboxConfigError(
                     f"Environment variable {key!r} is reserved for host proxy configuration."
+                )
+            if key in _RESERVED_TASK_ENV_KEYS:
+                raise SandboxConfigError(
+                    f"Environment variable {key!r} is reserved for Cordon contract sockets."
                 )
             if not isinstance(value, str) or "\x00" in value:
                 raise SandboxConfigError(f"Invalid environment variable value for {key!r}")
@@ -145,8 +177,40 @@ class SandboxConfig:
                 raise SandboxConfigError(f"extra_ro_binds source does not exist: {src_path}")
             if not isinstance(dst, str) or not dst.startswith("/") or "\x00" in dst:
                 raise SandboxConfigError(f"Invalid extra_ro_binds destination: {dst!r}")
+            norm_dst = os.path.normpath(dst)
+            if norm_dst in _RESERVED_CORDON_DESTS or norm_dst.startswith("/cordon/out/"):
+                raise SandboxConfigError(
+                    f"extra_ro_binds destination collides with reserved Cordon path: {dst!r}"
+                )
             validated_binds.append((src_path, dst))
         object.__setattr__(self, "extra_ro_binds", tuple(validated_binds))
+
+        if self.task_spec is not None:
+            if not isinstance(self.task_spec, Mapping):
+                raise SandboxConfigError(
+                    f"task_spec must be a mapping, got {type(self.task_spec).__name__}"
+                )
+            try:
+                serialized = json.dumps(dict(self.task_spec), allow_nan=False, sort_keys=True)
+            except (TypeError, ValueError) as exc:
+                raise SandboxConfigError(f"task_spec must be strictly JSON-serializable: {exc}") from exc
+            if len(serialized.encode("utf-8")) > MAX_TASK_SPEC_BYTES:
+                raise SandboxConfigError(
+                    f"task_spec exceeds maximum size of {MAX_TASK_SPEC_BYTES} bytes."
+                )
+            cloned: dict[str, Any] = json.loads(serialized)
+            if "mode" in cloned and cloned["mode"] != self.mode.value:
+                raise SandboxConfigError(
+                    f"task_spec mode {cloned['mode']!r} conflicts with sandbox mode {self.mode.value!r}."
+                )
+            nested_task = cloned.get("task")
+            if isinstance(nested_task, dict) and "mode" in nested_task:
+                if nested_task["mode"] != self.mode.value:
+                    raise SandboxConfigError(
+                        f"task_spec.task.mode {nested_task['mode']!r} conflicts with "
+                        f"sandbox mode {self.mode.value!r}."
+                    )
+            object.__setattr__(self, "task_spec", cloned)
 
         if self.proxy_socket_path is not None:
             sock_path = Path(self.proxy_socket_path)
@@ -186,6 +250,151 @@ class SandboxResult:
     duration_ms: int
     stdout_truncated: bool = False
     stderr_truncated: bool = False
+    worker_result: dict[str, Any] | None = None
+    worker_result_error: str | None = None
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant disallowed: {token!r}")
+
+
+def validate_worker_result(data: Any) -> dict[str, Any]:
+    """Validate parsed `/cordon/out/result.json` payload against Contract v1.0."""
+    if not isinstance(data, dict):
+        raise ValueError("result.json root must be a JSON object.")
+    schema_version = data.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version != "1.0":
+        raise ValueError(f"schema_version must be '1.0', got {schema_version!r}.")
+    status = data.get("status")
+    if not isinstance(status, str) or status not in VALID_WORKER_RESULT_STATUSES:
+        raise ValueError(
+            f"status must be one of {sorted(VALID_WORKER_RESULT_STATUSES)}, got {status!r}."
+        )
+    summary = data.get("summary")
+    if not isinstance(summary, str):
+        raise ValueError("summary must be a string.")
+    if "\x00" in summary:
+        raise ValueError("summary must not contain NUL bytes.")
+    if len(summary) > MAX_WORKER_SUMMARY_CHARS:
+        raise ValueError(f"summary exceeds {MAX_WORKER_SUMMARY_CHARS} characters.")
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("findings must be a list.")
+    for idx, item in enumerate(findings):
+        if not isinstance(item, (dict, str)):
+            raise ValueError(f"findings[{idx}] must be an object or string.")
+    turns_used = data.get("turns_used")
+    if isinstance(turns_used, bool) or not isinstance(turns_used, int) or turns_used < 0:
+        raise ValueError(f"turns_used must be an integer >= 0, got {turns_used!r}.")
+
+    if "verify" in data and data["verify"] is not None and not isinstance(data["verify"], dict):
+        raise ValueError("verify must be an object or null.")
+    if "artifacts" in data and data["artifacts"] is not None and not isinstance(data["artifacts"], list):
+        raise ValueError("artifacts must be a list.")
+    if (
+        "diagnostics" in data
+        and data["diagnostics"] is not None
+        and not isinstance(data["diagnostics"], list)
+    ):
+        raise ValueError("diagnostics must be a list.")
+    return dict(data)
+
+
+def _extract_worker_result(out_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Safely inspect, read, and validate host-side `<out_dir>/result.json`."""
+    try:
+        dir_st = os.lstat(out_dir)
+    except OSError as exc:
+        return None, f"failed to stat worker output directory: {exc}"
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return None, "worker output directory is invalid or symlinked"
+
+    result_path = out_dir / "result.json"
+    try:
+        st = os.lstat(result_path)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"failed to stat result.json: {exc}"
+
+    if stat.S_ISLNK(st.st_mode):
+        return None, "refusing symlinked result.json"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "refusing non-regular result.json"
+    if st.st_size > MAX_WORKER_RESULT_BYTES:
+        return None, f"result.json exceeds {MAX_WORKER_RESULT_BYTES} byte limit ({st.st_size} bytes)"
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(result_path), flags)
+    except OSError as exc:
+        return None, f"failed to open result.json: {exc}"
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "refusing non-regular result.json"
+        if fst.st_size > MAX_WORKER_RESULT_BYTES:
+            return None, f"result.json exceeds {MAX_WORKER_RESULT_BYTES} byte limit"
+        buf = bytearray()
+        while True:
+            remaining = (MAX_WORKER_RESULT_BYTES + 1) - len(buf)
+            if remaining <= 0:
+                break
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if len(buf) > MAX_WORKER_RESULT_BYTES:
+            return None, f"result.json exceeds {MAX_WORKER_RESULT_BYTES} byte limit"
+    except OSError as exc:
+        return None, f"failed to read result.json: {exc}"
+    finally:
+        os.close(fd)
+
+    try:
+        text = bytes(buf).decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "result.json is not valid UTF-8"
+
+    try:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"invalid JSON in result.json: {exc}"
+
+    try:
+        validated = validate_worker_result(parsed)
+    except ValueError as exc:
+        return None, f"invalid result.json schema: {exc}"
+
+    return validated, None
+
+
+def _force_rmtree(path: Path) -> None:
+    """Remove a directory tree even if sandboxed workers left read-only files/dirs."""
+
+    def _onexc(func: Any, target: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError):
+            raise exc
+        target_path = Path(target)
+        parent = target_path.parent
+        try:
+            if os.path.lexists(parent) and not parent.is_symlink():
+                os.chmod(parent, 0o700)
+        except OSError:
+            pass
+        try:
+            st = os.lstat(target_path)
+            if not stat.S_ISLNK(st.st_mode):
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(target_path, 0o700)
+                else:
+                    os.chmod(target_path, 0o600)
+        except OSError:
+            pass
+        func(target)
+
+    shutil.rmtree(path, onexc=_onexc)
 
 
 @dataclass(frozen=True)
@@ -285,6 +494,8 @@ def _build_bwrap_args(
     *,
     bwrap_bin: str,
     empty_ro_guard_dir: Path | None,
+    task_file: Path | None = None,
+    out_dir: Path | None = None,
 ) -> list[str]:
     if guards.needs_empty_guard_dir and empty_ro_guard_dir is None:
         raise SandboxConfigError("empty_ro_guard_dir is required for active .git/.github guards.")
@@ -338,10 +549,34 @@ def _build_bwrap_args(
     }
     sandbox_env.update(config.extra_env)
 
+    needs_cordon_dir = (
+        (config.task_spec is not None)
+        or config.mount_worker
+        or (config.proxy_socket_path is not None)
+    )
+    if needs_cordon_dir:
+        args.extend(["--dir", "/cordon"])
+
+    if config.task_spec is not None:
+        if task_file is None or out_dir is None:
+            raise SandboxConfigError(
+                "task_file and out_dir are required when task_spec is configured."
+            )
+        args.extend(["--ro-bind", str(task_file), _SANDBOX_TASK_SPEC_PATH])
+        args.extend(["--bind", str(out_dir), _SANDBOX_OUT_DIR])
+        sandbox_env["CORDON_WORKDIR"] = "/work"
+        sandbox_env["CORDON_TASK_SPEC"] = _SANDBOX_TASK_SPEC_PATH
+        sandbox_env["CORDON_RESULT_PATH"] = _SANDBOX_RESULT_PATH
+
+    if config.mount_worker:
+        worker_path = Path(__file__).resolve().parent / "worker.py"
+        if not os.path.lexists(worker_path) or worker_path.is_symlink() or not worker_path.is_file():
+            raise SandboxConfigError(f"Worker script missing or invalid: {worker_path}")
+        args.extend(["--ro-bind", str(worker_path), _SANDBOX_WORKER_PATH])
+
     effective_command = list(command)
     if config.proxy_socket_path is not None:
         assert config.proxy_token is not None
-        args.extend(["--dir", "/cordon"])
         args.extend(["--bind", str(config.proxy_socket_path), _SANDBOX_PROXY_SOCK_PATH])
         sandbox_env["CORDON_PROXY_SOCK"] = _SANDBOX_PROXY_SOCK_PATH
         sandbox_env["CORDON_PROXY_TOKEN"] = config.proxy_token
@@ -366,6 +601,8 @@ def build_sandbox_argv(
     *,
     empty_ro_guard_dir: Path | None = None,
     unit_name: str | None = None,
+    task_file: Path | None = None,
+    out_dir: Path | None = None,
 ) -> tuple[list[str], str]:
     """Build the full systemd-run + bwrap argv list and transient unit name."""
     cmd_argv = _validate_command(command)
@@ -380,6 +617,8 @@ def build_sandbox_argv(
         guards,
         bwrap_bin=bwrap_bin,
         empty_ro_guard_dir=empty_ro_guard_dir,
+        task_file=task_file,
+        out_dir=out_dir,
     )
 
     argv = [
@@ -469,6 +708,11 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
 
     guard_tmpdir: tempfile.TemporaryDirectory[str] | None = None
     empty_ro_guard_dir: Path | None = None
+    ctrl_dir: Path | None = None
+    ctrl_task_file: Path | None = None
+    ctrl_out_dir: Path | None = None
+    worker_result: dict[str, Any] | None = None
+    worker_result_error: str | None = None
     created_github_stub = False
     github_path = config.workdir / ".github"
     proc: subprocess.Popen[bytes] | None = None
@@ -487,6 +731,17 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             empty_ro_guard_dir = Path(guard_tmpdir.name)
             os.chmod(empty_ro_guard_dir, 0o555)
 
+        if config.task_spec is not None:
+            ctrl_dir = Path(tempfile.mkdtemp(prefix="cordon-ctrl-"))
+            os.chmod(ctrl_dir, 0o700)
+            ctrl_task_file = ctrl_dir / "task.json"
+            task_payload = json.dumps(config.task_spec, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            ctrl_task_file.write_text(task_payload, encoding="utf-8")
+            os.chmod(ctrl_task_file, 0o444)
+            ctrl_out_dir = ctrl_dir / "out"
+            ctrl_out_dir.mkdir(mode=0o700)
+            os.chmod(ctrl_out_dir, 0o700)
+
         if guards.github_guard == "create_stub":
             github_path.mkdir(mode=0o555)
             created_github_stub = True
@@ -496,6 +751,8 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             cmd_argv,
             empty_ro_guard_dir=empty_ro_guard_dir,
             unit_name=unit_name,
+            task_file=ctrl_task_file,
+            out_dir=ctrl_out_dir,
         )
 
         proc = subprocess.Popen(
@@ -541,6 +798,8 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             stdout_thread.join(timeout=2.0)
         if stderr_thread is not None:
             stderr_thread.join(timeout=2.0)
+        if ctrl_out_dir is not None:
+            worker_result, worker_result_error = _extract_worker_result(ctrl_out_dir)
         if created_github_stub:
             try:
                 if os.path.lexists(github_path) and not github_path.is_symlink() and github_path.is_dir():
@@ -554,6 +813,11 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             except OSError:
                 pass
             guard_tmpdir.cleanup()
+        if ctrl_dir is not None and ctrl_dir.exists():
+            try:
+                _force_rmtree(ctrl_dir)
+            except OSError:
+                pass
 
     duration_ms = int((time.monotonic() - start) * 1000)
     stdout_text, stdout_truncated = stdout_slot[0] if stdout_slot else ("", False)
@@ -574,4 +838,6 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
         duration_ms=duration_ms,
         stdout_truncated=stdout_truncated,
         stderr_truncated=stderr_truncated,
+        worker_result=worker_result,
+        worker_result_error=worker_result_error,
     )

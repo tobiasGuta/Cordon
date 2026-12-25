@@ -50,6 +50,7 @@ from cordon.proxy import (
 from cordon.sandbox import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TASKS_MAX,
+    MAX_WORKER_RESULT_BYTES,
     ResourceLimits,
     SandboxConfig,
     SandboxConfigError,
@@ -59,6 +60,7 @@ from cordon.sandbox import (
     SandboxResult,
     build_sandbox_argv,
     run_in_sandbox,
+    validate_worker_result,
 )
 from cordon.worktree import WorktreeError, WorktreeHandle, ephemeral_worktree
 
@@ -77,6 +79,7 @@ __all__ = [
     "DEFAULT_MAX_TOTAL_RESPONSE_BYTES",
     "DEFAULT_TASKS_MAX",
     "DEFAULT_UPSTREAM_TIMEOUT_SECONDS",
+    "MAX_WORKER_RESULT_BYTES",
     "POLICY_REJECTED_EXIT_CODE",
     "VALID_TRANSITIONS",
     "ArtifactRecord",
@@ -119,6 +122,7 @@ __all__ = [
     "run_host_proxy",
     "run_in_sandbox",
     "scan_patch_secrets",
+    "validate_worker_result",
 ]
 
 __version__ = "0.1.0"

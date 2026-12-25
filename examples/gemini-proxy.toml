@@ -1,0 +1,24 @@
+# Example Cordon HostLLMProxy configuration for Gemini's OpenAI-compatible endpoint.
+# Provide GEMINI_API_KEY in the host environment only; it is never mounted or passed
+# into the sandbox.
+
+[proxy]
+max_requests = 40
+max_request_bytes = 2097152
+max_total_request_bytes = 20971520
+max_response_bytes = 10485760
+max_total_response_bytes = 52428800
+upstream_timeout_seconds = 60.0
+client_timeout_seconds = 15.0
+max_concurrent_connections = 8
+
+[[routes]]
+name = "gemini"
+path_prefix = "/gemini"
+upstream_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+allowed_methods = ["POST", "GET"]
+allowed_path_prefixes = ["/chat/completions", "/models"]
+auth_env_var = "GEMINI_API_KEY"
+auth_header = "Authorization"
+auth_scheme = "Bearer"
+allow_private_upstream = false

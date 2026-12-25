@@ -17,12 +17,13 @@ Every worker executes inside a `bwrap` mount namespace with `cwd` set to `/work`
 | `/work` | `ro` or `rw` | Detached ephemeral Git worktree | Controlled by `CORDON_MODE`. |
 | `/work/.git` | `ro` (masked) | `/dev/null` (file) or empty `0o555` dir | Masked in both `ro` and `rw` modes to hide host paths and prevent tampering. |
 | `/work/.github` | `ro` (enforced) | Existing `.github/` or empty `0o555` guard dir | In `rw` mode, always overlaid read-only so workers cannot create, edit, rename, or delete CI workflows. Symlink or non-directory `.github` fails closed. |
-| `/cordon/task.json` | `ro` | Host-generated temp JSON file | Read-only task specification (future worker stage; path reserved in v1.0). |
-| `/cordon/out/result.json` | `rw` (dedicated dir) | Host-created temp output directory | Writable even when `/work` is `ro` so read-only workers can emit structured results. |
+| `/cordon/task.json` | `ro` | Host-generated `0o444` temp JSON file | Read-only task specification mounted when `SandboxConfig.task_spec` is provided. |
+| `/cordon/out/result.json` | `rw` (dedicated dir) | Host-created `0o700` temp output directory | Writable even when `/work` is `ro` so read-only workers can emit structured results. |
+| `/cordon/worker.py` | `ro` | `src/cordon/worker.py` | Self-contained stdlib reference worker; mounted only when `mount_worker=True`. |
 | `/cordon/proxy.sock` | `rw` (single socket) | Per-run `0o600` host Unix socket inside `0o700` temp dir | Mounted only when `--proxy-config` / `proxy_socket_path` is enabled. Sole egress channel under `--unshare-net`. |
 | `/cordon/bridge.py` | `ro` | `src/cordon/bridge.py` | Self-contained loopback-to-UDS TCP forwarder; mounted only when proxy mode is enabled with `enable_loopback_bridge=True`. |
 
-> **Milestone 1 status:** `sandbox.py` currently supports `extra_ro_binds` and `extra_env` primitives to mount `/cordon/task.json` and bind future worker artifacts. Dedicated `/cordon/out` orchestration is wired in a later milestone without changing this contract.
+> **Milestone 4A status:** `sandbox.py` natively provisions the `0o700` per-run control directory (`task.json` `0o444` + writable `out/` `0o700`), mounts `/cordon/worker.py` when `mount_worker=True`, extracts and validates `/cordon/out/result.json` on the host before teardown, and removes the control directory in `finally:`.
 
 ## 2. Environment Allowlist
 
@@ -35,9 +36,9 @@ Sandboxes always run with `--clearenv`. Only the following variables are permitt
 | `LANG` | `C.UTF-8` | Yes |
 | `LC_ALL` | `C.UTF-8` | Yes |
 | `CORDON_MODE` | `ro` or `rw` | Yes |
-| `CORDON_WORKDIR` | `/work` | Reserved for worker runs |
-| `CORDON_TASK_SPEC` | `/cordon/task.json` | Reserved for worker runs |
-| `CORDON_RESULT_PATH` | `/cordon/out/result.json` | Reserved for worker runs |
+| `CORDON_WORKDIR` | `/work` | Only when `task_spec` is set |
+| `CORDON_TASK_SPEC` | `/cordon/task.json` | Only when `task_spec` is set |
+| `CORDON_RESULT_PATH` | `/cordon/out/result.json` | Only when `task_spec` is set |
 | `CORDON_PROXY_SOCK` | `/cordon/proxy.sock` | Only when proxy mode is enabled |
 | `CORDON_PROXY_TOKEN` | Ephemeral per-run token | Only when proxy mode is enabled |
 | `CORDON_PROXY_URL` | `http://127.0.0.1:<port>` | Only when proxy mode and loopback bridge are enabled |
@@ -80,13 +81,16 @@ Written by the host before starting the worker and mounted read-only:
 
 ## 4. Worker Result JSON (`/cordon/out/result.json`)
 
-Written by the worker before exiting (optional for raw `cordon exec` commands):
+Written atomically (`tmp` + `os.replace`) by the worker before exiting (optional for raw `cordon exec` commands, required for `cordon run`):
 
 ```json
 {
   "schema_version": "1.0",
   "status": "ok",
   "summary": "Brief human-readable outcome",
+  "findings": [],
+  "turns_used": 3,
+  "verify": null,
   "artifacts": [],
   "diagnostics": []
 }
@@ -94,9 +98,14 @@ Written by the worker before exiting (optional for raw `cordon exec` commands):
 
 - `schema_version`: Must be `"1.0"`.
 - `status`: One of `"ok"`, `"error"`, `"blocked"`, or `"refused"`.
-- `summary`: Short plain-text summary (untrusted input; host validates length/encoding).
-- `artifacts`: List of structured artifact descriptors (relative paths under `/work` or `/cordon/out`).
-- `diagnostics`: List of structured diagnostic objects/messages emitted by the worker.
+- `summary`: Short plain-text summary (untrusted input; no NUL bytes, max `32_768` characters).
+- `findings`: List of structured finding objects or strings.
+- `turns_used`: Non-negative integer (booleans rejected).
+- `verify`: Optional object (e.g., `{"ran": true, "exit_code": 0, "passed": true, "timed_out": false}`) or `null`.
+- `artifacts`: Optional list of structured artifact descriptors.
+- `diagnostics`: Optional list of structured diagnostic objects/messages emitted by the worker.
+
+**Host-side extraction & validation:** After sandbox exit (and before cleaning up the control directory), `sandbox.py` inspects `/cordon/out` and `/cordon/out/result.json` with `os.lstat`, opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies regular-file type via `os.fstat`, enforces a hard `512 KiB` (`524_288` byte) cap, rejects invalid UTF-8 and non-standard JSON constants (`NaN`, `Infinity`), and validates the schema above. Failures populate `SandboxResult.worker_result_error` and leave `worker_result = None`. In `cordon run`, missing, invalid, or non-`ok` `result.json` fails closed (marks ledger `FAILED`, skips patch extraction, and exits non-zero).
 
 ## 5. Host-Side Diff & Verification Contract
 
@@ -128,3 +137,17 @@ When `--proxy-config <path.toml>` is passed to `cordon exec` (or `HostLLMProxy` 
   - Resolves upstream DNS once per request on the host, rejects non-global IPs unless `allow_private_upstream=true`, pins the TCP connection to the resolved IP while preserving TLS `server_hostname` (SNI) and `Host` header (including non-default ports), and blocks all `3xx` upstream redirects with `403 Forbidden`.
 - **Streaming, budgets & concurrency**: Responses with bodies stream incrementally via HTTP/1.1 `Transfer-Encoding: chunked` + `Connection: close` (preserving SSE `text/event-stream`). Per-run atomic limits enforce `max_requests`, `max_request_bytes`, `max_total_request_bytes`, `max_response_bytes`, `max_total_response_bytes` (`429` / `413`), and `max_concurrent_connections` (`503`) with client and upstream timeouts.
 - **Zero-leak & audit**: Real host secrets (raw and URL-encoded) are scrubbed from forwarded response headers, status reasons, streamed response bodies (boundary-safe), error payloads, and audit metadata. When `--ledger` is enabled, `PROXY_REQUEST`, `PROXY_BLOCKED`, and `PROXY_BUDGET_EXCEEDED` events record structured metadata (route, method, query-stripped path, status code, byte counts, duration, blocked reason) without bodies or credentials.
+
+## 7. Reference Stdlib Worker & `cordon run` (Milestone 4A)
+
+`src/cordon/worker.py` is a self-contained, zero-dependency Python 3.12+ reference coding/diagnostic worker mounted read-only at `/cordon/worker.py` and invoked via `/usr/bin/python3 /cordon/worker.py`. It imports only the Python standard library (never `cordon`), uses no shell, and speaks to OpenAI-compatible `/chat/completions` endpoints solely through `CORDON_PROXY_URL` + `X-Cordon-Proxy-Token`.
+
+- **Tool surface**:
+  - `ro` and `rw`: `list_dir`, `read_file`, `search_text`, and terminal `finish(status, summary, findings)`.
+  - `rw` only (omitted from `tools` schema and rejected on invocation in `ro`): `replace_in_file` (unique exact match + atomic replace), `write_file` (atomic replace), and `run_verify()` (registered only when `verify_cmd` is provided; executes exact pre-declared `argv` with `shell=False` and strips `CORDON_PROXY_*` env vars from the verify subprocess).
+- **Safety caps & replay**:
+  - Path resolution rejects absolute paths, `..`, backslashes, NUL bytes, `.git`/`.github`, and any symlink component (`os.lstat` walk + `os.path.realpath`). Writes also enforce `allowed_target_files` globs.
+  - Per-tool output caps (`read_file`: 24 KiB, `search_text`: 24 KiB, `run_verify`: 16 KiB/stream, hard ceiling 32 KiB per serialized tool result) set `"truncated": true` when exceeded.
+  - Returned assistant message dicts are replayed verbatim (preserving provider metadata such as `tool_calls[i].extra_content.google.thought_signature`), with `role="tool"` replies emitted in exact `tool_calls` order.
+  - Upstream `429` (respecting `Retry-After`) and transient `503` trigger bounded exponential backoff + jitter; `HostLLMProxy` budget `429` codes, `403`, and `413` fail immediately without retry.
+- **Orchestration (`cordon run`)**: Combines `ephemeral_worktree()`, `HostLLMProxy`, `run_in_sandbox(mount_worker=True, task_spec=...)`, strict `result.json` gating, host `extract_and_evaluate_patch()` (in `rw` mode on `worker_result.status == "ok"`), and SQLite WAL `RunLedger` persistence (`kind="worker_result"`, `kind="policy_report"`, `kind="fix_patch"`). See `examples/gemini-proxy.toml` for a ready-to-use Gemini OpenAI-compatible proxy config.

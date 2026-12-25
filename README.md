@@ -2,14 +2,14 @@
 
 **Cordon** is a model-agnostic, kernel-isolated execution harness and policy gate for AI coding agents on Linux.
 
-## Milestone 1: "The Empty House"
+## Milestones 1–4A
 
-Milestone 1 contains zero LLM SDKs, zero webhooks, zero GitHub API calls, and zero agent prompts. It establishes the containment boundary and proves it holds against deliberately hostile scripts:
+Cordon keeps zero third-party runtime dependencies (Python 3.12+ standard library only), zero webhooks, and zero GitHub API calls:
 
-- Bare mirror (`--no-hardlinks`) + ephemeral detached Git worktree manager with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
-- `bwrap` (`--unshare-all --die-with-parent --new-session --clearenv`) + `systemd-run --user --scope` cgroup v2 resource containment (`MemoryMax`, `MemorySwapMax=0`, `CPUQuota`, `TasksMax`, hard wall-clock timeout, bounded stdout/stderr capture).
-- `ro` and `rw` workspace modes, with `.git` masked in both modes and `.github/` forced read-only/blocked in `rw` mode.
-- Minimal CLI (`cordon doctor`, `cordon exec`) using Python 3.12+ standard library only.
+- **Milestone 1 ("The Empty House"):** Bare mirror (`--no-hardlinks`) + ephemeral detached Git worktree manager, `bwrap --unshare-all --clearenv` + `systemd-run --user --scope` cgroup v2 resource containment, `.git` masking, and `.github/` read-only enforcement.
+- **Milestone 2 (Policy Gate & Ledger):** Host-side canonical patch extraction, secret scanning, path/diff policy gates (`POLICY_REJECTED` exit code `3`), and SQLite WAL `RunLedger` with `0o600` artifacts.
+- **Milestone 3 (Host LLM Proxy):** Credential-injecting host Unix domain socket HTTP/1.1 proxy with loopback bridge (`/cordon/bridge.py`), anti-SSRF/smuggling defenses, streaming secret scrubbing, budgets, and audit logging.
+- **Milestone 4A (Contract Sockets & Reference Stdlib Worker):** Dedicated `/cordon/task.json` (`0o444`) and `/cordon/out/result.json` (`0o700` dir, host `lstat`/`O_NOFOLLOW`/`512 KiB` validation) sockets, self-contained stdlib worker (`/cordon/worker.py`) for OpenAI-compatible `/chat/completions` endpoints, and the end-to-end `cordon run` CLI.
 
 See [AGENTS.md](AGENTS.md) for permanent engineering invariants and [docs/CONTRACT.md](docs/CONTRACT.md) for the model-agnostic worker I/O contract.
 
@@ -39,6 +39,21 @@ Run a command inside an ephemeral worktree and kernel sandbox:
 
 ```bash
 .venv/bin/cordon exec --repo /path/to/repo --ref HEAD --mode ro -- /usr/bin/python3 -c 'import os; print(os.getcwd(), sorted(os.listdir(".")))'
+```
+
+Run the reference stdlib coding/diagnostic worker via `HostLLMProxy` (using `examples/gemini-proxy.toml` and `GEMINI_API_KEY` on the host only):
+
+```bash
+.venv/bin/cordon run \
+  --repo /path/to/repo \
+  --mode rw \
+  --task "Fix the failing unit test in math_utils.py" \
+  --proxy-config examples/gemini-proxy.toml \
+  --route /gemini \
+  --model gemini-2.5-flash \
+  --verify-cmd-json '["/usr/bin/python3", "-m", "unittest", "-v"]' \
+  --allow-path math_utils.py \
+  --ledger ~/.local/state/cordon/ledger.sqlite3
 ```
 
 ## Tests

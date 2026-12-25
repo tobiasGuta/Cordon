@@ -19,6 +19,41 @@ from typing import Any
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ARTIFACT_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BUSY_TIMEOUT_MS = 5000
+_VALID_WORKER_STATUSES: frozenset[str] = frozenset({"ok", "error", "blocked", "refused"})
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise LedgerError(f"Non-standard JSON constant disallowed in worker_result: {token!r}")
+
+
+def _validate_worker_result_payload(content: bytes | str) -> None:
+    text = content.decode("utf-8") if isinstance(content, bytes) else content
+    try:
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise LedgerError(f"Invalid JSON for worker_result artifact: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise LedgerError("worker_result artifact must be a JSON object.")
+    if parsed.get("schema_version") != "1.0":
+        raise LedgerError(
+            f"worker_result schema_version must be '1.0', got {parsed.get('schema_version')!r}."
+        )
+    status = parsed.get("status")
+    if not isinstance(status, str) or status not in _VALID_WORKER_STATUSES:
+        raise LedgerError(
+            f"worker_result status must be one of {sorted(_VALID_WORKER_STATUSES)}, got {status!r}."
+        )
+    summary = parsed.get("summary")
+    if not isinstance(summary, str) or "\x00" in summary:
+        raise LedgerError("worker_result summary must be a valid string without NUL bytes.")
+    findings = parsed.get("findings")
+    if not isinstance(findings, list):
+        raise LedgerError("worker_result findings must be a list.")
+    turns_used = parsed.get("turns_used")
+    if isinstance(turns_used, bool) or not isinstance(turns_used, int) or turns_used < 0:
+        raise LedgerError(
+            f"worker_result turns_used must be an integer >= 0, got {turns_used!r}."
+        )
 
 
 class LedgerError(Exception):
@@ -667,6 +702,13 @@ class RunLedger:
                 raise LedgerError(
                     f"Refusing to store fix_patch artifact for unapproved run {safe_run_id!r}."
                 )
+            if kind == "worker_result":
+                try:
+                    _validate_worker_result_payload(content)
+                except UnicodeDecodeError as exc:
+                    raise LedgerError(
+                        f"worker_result artifact for run {safe_run_id!r} is not valid UTF-8."
+                    ) from exc
 
             run_art_dir = self.artifact_dir / safe_run_id
             _ensure_private_dir(self.artifact_dir)
@@ -703,6 +745,23 @@ class RunLedger:
                 size_bytes=size_bytes,
                 created_at=now,
             )
+
+    def store_worker_result(
+        self,
+        run_id: str,
+        worker_result: Mapping[str, Any],
+        filename: str = "worker_result.json",
+    ) -> ArtifactRecord:
+        """Validate and canonically store a worker_result.json artifact."""
+        if not isinstance(worker_result, Mapping):
+            raise LedgerError("worker_result must be a mapping.")
+        try:
+            payload = (
+                json.dumps(dict(worker_result), indent=2, sort_keys=True, allow_nan=False) + "\n"
+            )
+        except (TypeError, ValueError) as exc:
+            raise LedgerError(f"worker_result is not strictly JSON-serializable: {exc}") from exc
+        return self.store_artifact(run_id, "worker_result", filename, payload)
 
     def get_run(self, run_id: str) -> RunRecord:
         safe_run_id = _validate_run_id(run_id)
