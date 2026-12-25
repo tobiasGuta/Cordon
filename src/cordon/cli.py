@@ -22,6 +22,14 @@ from cordon.ledger import (
     generate_run_id,
     write_private_file,
 )
+from cordon.pipeline import (
+    PIPELINE_CONFIG_EXIT_CODE,
+    PipelineConfig,
+    PipelineConfigError,
+    PipelineError,
+    PipelineResult,
+    run_pipeline,
+)
 from cordon.policy import (
     POLICY_REJECTED_EXIT_CODE,
     PolicyConfig,
@@ -404,6 +412,126 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Output run inspection as JSON.",
     )
+
+    pipe_parser = subparsers.add_parser(
+        "pipeline",
+        help="Run a deterministic Recon (ro) -> Patcher (rw) -> Host Verify (no-proxy) -> Cold Judge (ro) pipeline.",
+    )
+    pipe_parser.add_argument("--repo", required=True, help="Path to local Git repository.")
+    pipe_parser.add_argument("--ref", default="HEAD", help="Git ref or commit SHA (default: HEAD).")
+    pipe_parser.add_argument("--task", required=True, help="Task objective for the pipeline.")
+    pipe_parser.add_argument(
+        "--proxy-config",
+        required=True,
+        help="Path to TOML host LLM proxy configuration file.",
+    )
+    pipe_parser.add_argument(
+        "--pipeline-config",
+        default=None,
+        help="Optional TOML pipeline configuration file (`[pipeline]` + optional `[policy]`).",
+    )
+    pipe_parser.add_argument("--route", default=None, help="Default proxy route prefix (e.g., /gemini).")
+    pipe_parser.add_argument("--model", default=None, help="Default model identifier.")
+    pipe_parser.add_argument("--recon-route", default=None, help="Override route prefix for Recon stage.")
+    pipe_parser.add_argument("--recon-model", default=None, help="Override model for Recon stage.")
+    pipe_parser.add_argument("--patch-route", default=None, help="Override route prefix for Patcher stage.")
+    pipe_parser.add_argument("--patch-model", default=None, help="Override model for Patcher stage.")
+    pipe_parser.add_argument("--judge-route", default=None, help="Override route prefix for Cold Judge stage.")
+    pipe_parser.add_argument("--judge-model", default=None, help="Override model for Cold Judge stage.")
+    pipe_parser.add_argument("--recon-max-turns", type=int, default=None, help="Max LLM turns for Recon (default: 8).")
+    pipe_parser.add_argument("--patch-max-turns", type=int, default=None, help="Max LLM turns for Patcher (default: 12).")
+    pipe_parser.add_argument("--judge-max-turns", type=int, default=None, help="Max LLM turns for Cold Judge (default: 6).")
+    pipe_parser.add_argument(
+        "--max-patch-attempts",
+        type=int,
+        default=None,
+        help="Maximum Patcher attempts (default: 1, max: 3).",
+    )
+    pipe_parser.add_argument(
+        "--skip-judge",
+        action="store_true",
+        default=None,
+        help="Skip Stage 4 Cold Judge review.",
+    )
+    pipe_parser.add_argument(
+        "--verify-cmd-json",
+        default=None,
+        help="JSON array of argv strings for Patcher run_verify and Stage 3 Host Verify.",
+    )
+    pipe_parser.add_argument(
+        "--verify-arg",
+        action="append",
+        default=[],
+        help="Single argv entry for verification command (repeatable).",
+    )
+    pipe_parser.add_argument(
+        "--policy",
+        default=None,
+        help="Path to TOML policy configuration file (overrides [policy] in --pipeline-config).",
+    )
+    pipe_parser.add_argument(
+        "--allow-path",
+        action="append",
+        default=[],
+        help="Strict allowed relative path or glob ceiling for Patcher (repeatable).",
+    )
+    pipe_parser.add_argument(
+        "--ledger",
+        default=None,
+        help="Path to SQLite WAL run ledger database.",
+    )
+    pipe_parser.add_argument(
+        "--artifact-dir",
+        default=None,
+        help="Directory for per-run and per-pipeline artifacts.",
+    )
+    pipe_parser.add_argument("--memory-max", default="512M", help="cgroup MemoryMax (default: 512M).")
+    pipe_parser.add_argument("--cpu-quota", default="100%", help="cgroup CPUQuota (default: 100%%).")
+    pipe_parser.add_argument(
+        "--tasks-max",
+        type=int,
+        default=DEFAULT_TASKS_MAX,
+        help=f"cgroup TasksMax (default: {DEFAULT_TASKS_MAX}).",
+    )
+    pipe_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Hard wall-clock timeout in seconds per LLM stage (default: 120.0).",
+    )
+    pipe_parser.add_argument(
+        "--verify-timeout",
+        type=float,
+        default=None,
+        help="Hard wall-clock timeout in seconds for Stage 3 Host Verify (default: 120.0).",
+    )
+    pipe_parser.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        help=f"Max captured bytes per stdout/stderr stream (default: {DEFAULT_MAX_OUTPUT_BYTES}).",
+    )
+    pipe_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured pipeline summary as JSON.",
+    )
+
+    pipes_parser = subparsers.add_parser(
+        "pipelines",
+        help="List recorded pipelines from the SQLite WAL ledger.",
+    )
+    pipes_parser.add_argument("--ledger", default=None, help="Path to SQLite WAL run ledger database.")
+    pipes_parser.add_argument("--limit", type=int, default=20, help="Maximum pipelines to display (default: 20).")
+    pipes_parser.add_argument("--json", action="store_true", help="Output pipelines as JSON.")
+
+    inspect_pipe_parser = subparsers.add_parser(
+        "inspect-pipeline",
+        help="Inspect a single pipeline and its ordered stage records.",
+    )
+    inspect_pipe_parser.add_argument("pipeline_id", help="Pipeline ID to inspect.")
+    inspect_pipe_parser.add_argument("--ledger", default=None, help="Path to SQLite WAL run ledger database.")
+    inspect_pipe_parser.add_argument("--json", action="store_true", help="Output pipeline inspection as JSON.")
     return parser
 
 
@@ -1241,6 +1369,215 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_pipeline_summary(*, as_json: bool, result: PipelineResult) -> None:
+    if as_json:
+        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+        return
+    print(f"Pipeline: {result.pipeline_id}")
+    print(f"Status:   {result.status.value} (exit_code={result.exit_code})")
+    if result.resolved_sha:
+        print(f"SHA:      {result.resolved_sha}")
+    if result.summary:
+        print(f"Summary:  {result.summary}")
+    if result.scope is not None:
+        print(f"Scope:    {', '.join(result.scope.effective_allowed_files) or '(empty)'}")
+    if result.stages:
+        print("Stages:")
+        for stg in result.stages:
+            verdict_str = f" verdict={stg.verdict}" if stg.verdict else ""
+            route_str = f" [{stg.route_prefix} {stg.model}]" if stg.route_prefix and stg.model else ""
+            print(f"  - {stg.stage_name} (attempt {stg.attempt}) run={stg.run_id} status={stg.status}{verdict_str}{route_str}")
+    if result.final_patch_path:
+        print(f"Patch:    {result.final_patch_path} (sha256={result.final_patch_sha256})")
+
+
+def _parse_pipeline_verify_cmd(args: argparse.Namespace) -> tuple[str, ...] | None:
+    if args.verify_cmd_json is not None and args.verify_arg:
+        raise SandboxConfigError("Specify either --verify-cmd-json or --verify-arg, not both.")
+    if args.verify_cmd_json is not None:
+        try:
+            parsed = json.loads(args.verify_cmd_json)
+        except json.JSONDecodeError as exc:
+            raise SandboxConfigError(f"Invalid --verify-cmd-json: {exc}") from exc
+        if not isinstance(parsed, list) or not parsed:
+            raise SandboxConfigError("--verify-cmd-json must be a non-empty JSON array of strings.")
+        cmd: list[str] = []
+        for item in parsed:
+            if not isinstance(item, str) or not item or "\x00" in item:
+                raise SandboxConfigError(f"Invalid entry in --verify-cmd-json: {item!r}")
+            cmd.append(item)
+        return tuple(cmd)
+    if args.verify_arg:
+        cmd = []
+        for item in args.verify_arg:
+            if not isinstance(item, str) or not item or "\x00" in item:
+                raise SandboxConfigError(f"Invalid entry in --verify-arg: {item!r}")
+            cmd.append(item)
+        return tuple(cmd)
+    return None
+
+
+def _cmd_pipeline(args: argparse.Namespace) -> int:
+    try:
+        base_cfg = (
+            PipelineConfig.from_toml(args.pipeline_config)
+            if args.pipeline_config is not None
+            else PipelineConfig()
+        )
+        policy_cfg = (
+            PolicyConfig.from_toml(args.policy)
+            if args.policy is not None
+            else base_cfg.policy_config
+        )
+        verify_cmd = _parse_pipeline_verify_cmd(args)
+        overrides: dict[str, object] = {"policy_config": policy_cfg}
+        if args.route is not None:
+            overrides["default_route"] = args.route
+        if args.model is not None:
+            overrides["default_model"] = args.model
+        if args.recon_route is not None:
+            overrides["recon_route"] = args.recon_route
+        if args.recon_model is not None:
+            overrides["recon_model"] = args.recon_model
+        if args.patch_route is not None:
+            overrides["patch_route"] = args.patch_route
+        if args.patch_model is not None:
+            overrides["patch_model"] = args.patch_model
+        if args.judge_route is not None:
+            overrides["judge_route"] = args.judge_route
+        if args.judge_model is not None:
+            overrides["judge_model"] = args.judge_model
+        if args.recon_max_turns is not None:
+            overrides["recon_max_turns"] = args.recon_max_turns
+        if args.patch_max_turns is not None:
+            overrides["patch_max_turns"] = args.patch_max_turns
+        if args.judge_max_turns is not None:
+            overrides["judge_max_turns"] = args.judge_max_turns
+        if args.max_patch_attempts is not None:
+            overrides["max_patch_attempts"] = args.max_patch_attempts
+        if args.skip_judge is not None:
+            overrides["skip_judge"] = bool(args.skip_judge)
+        if args.verify_timeout is not None:
+            overrides["verify_timeout_seconds"] = args.verify_timeout
+        if verify_cmd is not None:
+            overrides["verify_cmd"] = verify_cmd
+        if args.allow_path:
+            overrides["allowed_target_files"] = tuple(args.allow_path)
+
+        pipeline_cfg = dataclasses.replace(base_cfg, **overrides)  # type: ignore[arg-type]
+        limits = ResourceLimits(
+            memory_max=args.memory_max,
+            memory_swap_max="0",
+            cpu_quota=args.cpu_quota,
+            tasks_max=args.tasks_max,
+            timeout_seconds=args.timeout,
+            max_output_bytes=args.max_output_bytes,
+        )
+        proxy_cfg = ProxyConfig.from_toml(args.proxy_config)
+        proxy_cfg.resolve_secrets(os.environ)
+
+        # Fail fast on route/model validation before creating ledger or worktrees.
+        for stage in ("recon", "patch") if pipeline_cfg.skip_judge else ("recon", "patch", "judge"):
+            route_prefix, _model = pipeline_cfg.resolve_stage_endpoint(stage)  # type: ignore[arg-type]
+            valid_prefixes = {r.path_prefix for r in proxy_cfg.routes}
+            if route_prefix not in valid_prefixes:
+                raise ProxyConfigError(
+                    f"Route {route_prefix!r} for stage {stage!r} not found in proxy config "
+                    f"(available: {sorted(valid_prefixes)})."
+                )
+    except (SandboxError, PolicyError, ProxyError, PipelineConfigError) as exc:
+        print(f"cordon pipeline: {exc}", file=sys.stderr)
+        return PIPELINE_CONFIG_EXIT_CODE
+
+    ledger: RunLedger | None = None
+    standalone_artifact_dir: Path | None = None
+    try:
+        if args.ledger is not None:
+            art_dir = Path(args.artifact_dir) if args.artifact_dir is not None else None
+            ledger = RunLedger(Path(args.ledger), artifact_dir=art_dir, create=True)
+        elif args.artifact_dir is not None:
+            standalone_artifact_dir = Path(args.artifact_dir).expanduser().resolve()
+
+        result = run_pipeline(
+            repo_path=args.repo,
+            objective=args.task,
+            config=pipeline_cfg,
+            proxy_config=proxy_cfg,
+            ref=args.ref,
+            limits=limits,
+            ledger=ledger,
+            standalone_artifact_dir=standalone_artifact_dir,
+        )
+    except (WorktreeError, SandboxError, PolicyError, LedgerError, ProxyError, PipelineError) as exc:
+        print(f"cordon pipeline: {exc}", file=sys.stderr)
+        return PIPELINE_CONFIG_EXIT_CODE
+    finally:
+        if ledger is not None:
+            ledger.close()
+
+    _print_pipeline_summary(as_json=args.json, result=result)
+    return result.exit_code
+
+
+def _cmd_pipelines(args: argparse.Namespace) -> int:
+    ledger_path = Path(args.ledger) if args.ledger is not None else default_ledger_path()
+    try:
+        with RunLedger(ledger_path, create=False) as ledger:
+            pipelines = ledger.list_pipelines(limit=args.limit)
+    except LedgerError as exc:
+        print(f"cordon pipelines: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps([p.to_dict() for p in pipelines], indent=2, sort_keys=True))
+        return 0
+
+    if not pipelines:
+        print("No pipelines recorded.")
+        return 0
+
+    print(f"{'PIPELINE_ID':<36} {'STATUS':<16} {'SHA':<12} {'CREATED_AT'}")
+    for pipe in pipelines:
+        print(f"{pipe.pipeline_id:<36} {pipe.status.value:<16} {pipe.resolved_sha[:12]:<12} {pipe.created_at}")
+    return 0
+
+
+def _cmd_inspect_pipeline(args: argparse.Namespace) -> int:
+    ledger_path = Path(args.ledger) if args.ledger is not None else default_ledger_path()
+    try:
+        with RunLedger(ledger_path, create=False) as ledger:
+            inspection = ledger.inspect_pipeline(args.pipeline_id)
+    except LedgerError as exc:
+        print(f"cordon inspect-pipeline: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(inspection.to_dict(), indent=2, sort_keys=True))
+        return 0
+
+    pipe = inspection.pipeline
+    print(f"Pipeline:  {pipe.pipeline_id}")
+    print(f"Status:    {pipe.status.value}")
+    print(f"Repo:      {pipe.repo_path} ({pipe.ref} -> {pipe.resolved_sha})")
+    print(f"Objective: {pipe.objective}")
+    print(f"Patch Run: {pipe.final_patch_run_id or '-'}")
+    print(f"Patch SHA: {pipe.final_patch_sha256 or '-'}")
+    print(f"Patch:     {inspection.final_patch_path or '-'}")
+    print(f"Created:   {pipe.created_at}")
+    print(f"Updated:   {pipe.updated_at}")
+    print("Stages:")
+    if not inspection.stages:
+        print("  (none)")
+    for stg in inspection.stages:
+        verdict_str = f" verdict={stg.verdict}" if stg.verdict else ""
+        sum_str = f" | {stg.summary}" if stg.summary else ""
+        print(
+            f"  [{stg.stage_seq}] {stg.stage_name:<6} attempt={stg.attempt} "
+            f"run={stg.run_id} status={stg.status}{verdict_str}{sum_str}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the `cordon` CLI."""
     parser = _build_parser()
@@ -1255,5 +1592,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_runs(args)
     if args.subcommand == "inspect":
         return _cmd_inspect(args)
+    if args.subcommand == "pipeline":
+        return _cmd_pipeline(args)
+    if args.subcommand == "pipelines":
+        return _cmd_pipelines(args)
+    if args.subcommand == "inspect-pipeline":
+        return _cmd_inspect_pipeline(args)
     parser.error(f"Unknown subcommand: {args.subcommand}")
     return 2

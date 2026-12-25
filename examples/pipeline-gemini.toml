@@ -1,0 +1,36 @@
+# Example Cordon Milestone 4B pipeline configuration for Gemini's OpenAI-compatible API.
+# Pair with `examples/gemini-proxy.toml` (with GEMINI_API_KEY set on the host only).
+
+[pipeline]
+default_route = "/gemini"
+default_model = "gemini-2.5-flash"
+
+# Optional per-stage route/model overrides (e.g., separate Cold Judge model or route):
+# recon_route = "/gemini"
+# recon_model = "gemini-2.5-flash"
+# patch_route = "/gemini"
+# patch_model = "gemini-2.5-flash"
+# judge_route = "/gemini"
+# judge_model = "gemini-2.5-pro"
+
+recon_max_turns = 8
+patch_max_turns = 12
+judge_max_turns = 6
+verify_timeout_seconds = 120.0
+max_patch_attempts = 2
+skip_judge = false
+max_brief_bytes = 16384
+max_patch_review_bytes = 65536
+
+# Optional strict scope ceiling & verification command:
+# allowed_target_files = ["src/**/*.py"]
+# verify_cmd = ["/usr/bin/python3", "-m", "unittest", "-v"]
+
+[policy]
+max_files_changed = 5
+max_diff_lines = 250
+max_patch_bytes = 131072
+allow_symlinks = false
+allow_binary = false
+allow_untracked = true
+scan_secrets = true

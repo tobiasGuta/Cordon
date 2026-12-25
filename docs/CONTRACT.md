@@ -18,6 +18,7 @@ Every worker executes inside a `bwrap` mount namespace with `cwd` set to `/work`
 | `/work/.git` | `ro` (masked) | `/dev/null` (file) or empty `0o555` dir | Masked in both `ro` and `rw` modes to hide host paths and prevent tampering. |
 | `/work/.github` | `ro` (enforced) | Existing `.github/` or empty `0o555` guard dir | In `rw` mode, always overlaid read-only so workers cannot create, edit, rename, or delete CI workflows. Symlink or non-directory `.github` fails closed. |
 | `/cordon/task.json` | `ro` | Host-generated `0o444` temp JSON file | Read-only task specification mounted when `SandboxConfig.task_spec` is provided. |
+| `/cordon/input/` | `ro` | Host-generated `0o555` dir of `0o444` files | Optional read-only host-provided input files (e.g., `fix.patch`, `verify_summary.json`; max 32 files, 256 KiB total). Mounted only when `SandboxConfig.input_files` is provided. |
 | `/cordon/out/result.json` | `rw` (dedicated dir) | Host-created `0o700` temp output directory | Writable even when `/work` is `ro` so read-only workers can emit structured results. |
 | `/cordon/worker.py` | `ro` | `src/cordon/worker.py` | Self-contained stdlib reference worker; mounted only when `mount_worker=True`. |
 | `/cordon/proxy.sock` | `rw` (single socket) | Per-run `0o600` host Unix socket inside `0o700` temp dir | Mounted only when `--proxy-config` / `proxy_socket_path` is enabled. Sole egress channel under `--unshare-net`. |
@@ -38,6 +39,7 @@ Sandboxes always run with `--clearenv`. Only the following variables are permitt
 | `CORDON_MODE` | `ro` or `rw` | Yes |
 | `CORDON_WORKDIR` | `/work` | Only when `task_spec` is set |
 | `CORDON_TASK_SPEC` | `/cordon/task.json` | Only when `task_spec` is set |
+| `CORDON_INPUT_DIR` | `/cordon/input` | Only when `input_files` is set |
 | `CORDON_RESULT_PATH` | `/cordon/out/result.json` | Only when `task_spec` is set |
 | `CORDON_PROXY_SOCK` | `/cordon/proxy.sock` | Only when proxy mode is enabled |
 | `CORDON_PROXY_TOKEN` | Ephemeral per-run token | Only when proxy mode is enabled |
@@ -104,6 +106,7 @@ Written atomically (`tmp` + `os.replace`) by the worker before exiting (optional
 - `verify`: Optional object (e.g., `{"ran": true, "exit_code": 0, "passed": true, "timed_out": false}`) or `null`.
 - `artifacts`: Optional list of structured artifact descriptors.
 - `diagnostics`: Optional list of structured diagnostic objects/messages emitted by the worker.
+- `stage_output`: Optional JSON object emitted by role-specialized pipeline stages (`recon`: `{"candidate_files": [...], "root_cause": "..."}`, `judge`: `{"verdict": "approve" | "reject", "blocking_issues": [...]}`). Omitted for `"default"` and `"patch"` roles.
 
 **Host-side extraction & validation:** After sandbox exit (and before cleaning up the control directory), `sandbox.py` inspects `/cordon/out` and `/cordon/out/result.json` with `os.lstat`, opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies regular-file type via `os.fstat`, enforces a hard `512 KiB` (`524_288` byte) cap, rejects invalid UTF-8 and non-standard JSON constants (`NaN`, `Infinity`), and validates the schema above. Failures populate `SandboxResult.worker_result_error` and leave `worker_result = None`. In `cordon run`, missing, invalid, or non-`ok` `result.json` fails closed (marks ledger `FAILED`, skips patch extraction, and exits non-zero).
 
@@ -151,3 +154,17 @@ When `--proxy-config <path.toml>` is passed to `cordon exec` (or `HostLLMProxy` 
   - Returned assistant message dicts are replayed verbatim (preserving provider metadata such as `tool_calls[i].extra_content.google.thought_signature`), with `role="tool"` replies emitted in exact `tool_calls` order.
   - Upstream `429` (respecting `Retry-After`) and transient `503` trigger bounded exponential backoff + jitter; `HostLLMProxy` budget `429` codes, `403`, and `413` fail immediately without retry.
 - **Orchestration (`cordon run`)**: Combines `ephemeral_worktree()`, `HostLLMProxy`, `run_in_sandbox(mount_worker=True, task_spec=...)`, strict `result.json` gating, host `extract_and_evaluate_patch()` (in `rw` mode on `worker_result.status == "ok"`), and SQLite WAL `RunLedger` persistence (`kind="worker_result"`, `kind="policy_report"`, `kind="fix_patch"`). See `examples/gemini-proxy.toml` for a ready-to-use Gemini OpenAI-compatible proxy config.
+
+## 8. Multi-Stage Local Orchestrator & `cordon pipeline` (Milestone 4B)
+
+`src/cordon/pipeline.py` chains isolated Cordon sandboxes into a deterministic four-stage pipeline with strict separation between generation and evaluation:
+
+1. **Recon (`mode="ro"`, `role="recon"`)**: Inspects `/work` read-only and returns `stage_output = {"candidate_files": [...], "root_cause": "..."}`. Host `resolve_patcher_scope()` normalizes POSIX paths, strips `..`, `.git`, `.github`, glob wildcards, and `PolicyConfig.blocked_path_globs`, enforces the user `--allow-path` ceiling strictly (falling back to `--allow-path` only if Recon succeeds with zero surviving candidates), and fails closed if no valid scope exists.
+2. **Patcher (`mode="rw"`, `role="patch"`)**: Receives only the objective, host-validated `effective_allowed_files`, a byte-bounded Recon brief (`max_brief_bytes`), and (on retry `attempt > 1`) only structured `blocking_issues` or Host Verify failure tails. Immediately evaluated via host `extract_and_evaluate_patch()`; `POLICY_REJECTED` aborts immediately (exit `3`) without retries, and empty diffs fail closed (exit `1`).
+3. **Host Verify (`mode="ro"`, no proxy — when `verify_cmd` is set)**: Never trusts `worker_result.verify`. Applies `fix.patch` on the host (`git apply --check` + `git apply`, scrubbed env, zero hooks) to a brand-new worktree at `resolved_sha` and runs `verify_cmd` in a `bwrap` + `systemd-run` sandbox with `PYTHONDONTWRITEBYTECODE=1` and zero proxy/bridge/worker mounts. Failures or timeouts skip Judge and retry if `attempt < max_patch_attempts`, else fail closed (`REJECTED_VERIFY`, exit `5`).
+4. **Cold Judge (`mode="ro"`, `role="judge"`, unless `skip_judge=True`)**: Runs in a fresh `ro` sandbox at the **unpatched base commit** with zero Patcher conversation history or rationalizations. Reads `/cordon/input/fix.patch` (never truncated; fails closed if `> max_patch_review_bytes`) and `/cordon/input/verify_summary.json` via `read_input(name, start_line, max_lines)`. Requires `status == "ok"` and `stage_output.verdict == "approve"`; any reject, missing verdict, or error fails closed (`REJECTED_JUDGE`, exit `4`).
+
+- **Worker roles & progress logging**: `worker.py` accepts optional `role` (`"default"`, `"recon"`, `"patch"`, `"judge"`), exposes `read_input` only when `/cordon/input/` is mounted, and emits flushed `[cordon-worker] ...` progress lines to `stderr` only (never `stdout`, never secrets or prompt bodies).
+- **Stage-scoped proxy isolation**: Each LLM stage gets its own fresh `HostLLMProxy` session restricted strictly to its assigned `RouteRule`.
+- **Additive ledger schema**: `pipelines` and `pipeline_stages` tables sit alongside existing M2–M4A `runs`/`events`/`artifacts` tables (migrating old DBs cleanly). Every stage remains inspectable via `cordon inspect <run_id>`.
+- **Exit codes**: `0` (`APPROVED`), `1` (`FAILED`), `2` (CLI/config error), `3` (`REJECTED_POLICY`), `4` (`REJECTED_JUDGE`), `5` (`REJECTED_VERIFY`), `124` (`TIMED_OUT`).

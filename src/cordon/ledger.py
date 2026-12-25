@@ -54,6 +54,12 @@ def _validate_worker_result_payload(content: bytes | str) -> None:
         raise LedgerError(
             f"worker_result turns_used must be an integer >= 0, got {turns_used!r}."
         )
+    if (
+        "stage_output" in parsed
+        and parsed["stage_output"] is not None
+        and not isinstance(parsed["stage_output"], dict)
+    ):
+        raise LedgerError("worker_result stage_output must be a JSON object or null.")
 
 
 class LedgerError(Exception):
@@ -91,6 +97,42 @@ VALID_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     RunStatus.FAILED: frozenset(),
     RunStatus.TIMED_OUT: frozenset(),
 }
+
+
+class PipelineStatus(StrEnum):
+    """Lifecycle states for a multi-stage Cordon pipeline execution."""
+
+    CREATED = "CREATED"
+    RUNNING = "RUNNING"
+    APPROVED = "APPROVED"
+    REJECTED_POLICY = "REJECTED_POLICY"
+    REJECTED_VERIFY = "REJECTED_VERIFY"
+    REJECTED_JUDGE = "REJECTED_JUDGE"
+    FAILED = "FAILED"
+    TIMED_OUT = "TIMED_OUT"
+
+
+VALID_PIPELINE_TRANSITIONS: dict[PipelineStatus, frozenset[PipelineStatus]] = {
+    PipelineStatus.CREATED: frozenset({PipelineStatus.RUNNING, PipelineStatus.FAILED}),
+    PipelineStatus.RUNNING: frozenset(
+        {
+            PipelineStatus.APPROVED,
+            PipelineStatus.REJECTED_POLICY,
+            PipelineStatus.REJECTED_VERIFY,
+            PipelineStatus.REJECTED_JUDGE,
+            PipelineStatus.FAILED,
+            PipelineStatus.TIMED_OUT,
+        }
+    ),
+    PipelineStatus.APPROVED: frozenset(),
+    PipelineStatus.REJECTED_POLICY: frozenset(),
+    PipelineStatus.REJECTED_VERIFY: frozenset(),
+    PipelineStatus.REJECTED_JUDGE: frozenset(),
+    PipelineStatus.FAILED: frozenset(),
+    PipelineStatus.TIMED_OUT: frozenset(),
+}
+
+VALID_PIPELINE_STAGES: frozenset[str] = frozenset({"recon", "patch", "verify", "judge"})
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -153,6 +195,47 @@ BEFORE DELETE ON events
 BEGIN
     SELECT RAISE(ABORT, 'events table is append-only');
 END;
+
+CREATE TABLE IF NOT EXISTS pipelines (
+    pipeline_id TEXT PRIMARY KEY,
+    repo_path TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    resolved_sha TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'CREATED',
+            'RUNNING',
+            'APPROVED',
+            'REJECTED_POLICY',
+            'REJECTED_VERIFY',
+            'REJECTED_JUDGE',
+            'FAILED',
+            'TIMED_OUT'
+        )
+    ),
+    final_patch_run_id TEXT,
+    final_patch_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (final_patch_run_id) REFERENCES runs (run_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS pipeline_stages (
+    pipeline_id TEXT NOT NULL,
+    stage_seq INTEGER NOT NULL,
+    stage_name TEXT NOT NULL CHECK (stage_name IN ('recon', 'patch', 'verify', 'judge')),
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    run_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    verdict TEXT,
+    summary TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (pipeline_id, stage_seq),
+    FOREIGN KEY (pipeline_id) REFERENCES pipelines (pipeline_id) ON DELETE RESTRICT,
+    FOREIGN KEY (run_id) REFERENCES runs (run_id) ON DELETE RESTRICT
+);
 """
 
 
@@ -164,6 +247,12 @@ def generate_run_id() -> str:
     """Generate a sortable, filesystem-safe unique run identifier."""
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     return f"cordon-{ts}-{uuid.uuid4().hex[:8]}"
+
+
+def generate_pipeline_id() -> str:
+    """Generate a sortable, filesystem-safe unique pipeline identifier."""
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return f"cordon-pipe-{ts}-{uuid.uuid4().hex[:8]}"
 
 
 def default_ledger_path() -> Path:
@@ -337,6 +426,112 @@ class RunInspection:
             "events": [e.to_dict() for e in self.events],
             "artifacts": [a.to_dict() for a in self.artifacts],
         }
+
+
+@dataclass(frozen=True)
+class PipelineRecord:
+    """Snapshot of a row in the `pipelines` table."""
+
+    pipeline_id: str
+    repo_path: str
+    ref: str
+    resolved_sha: str
+    objective: str
+    status: PipelineStatus
+    final_patch_run_id: str | None
+    final_patch_sha256: str | None
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pipeline_id": self.pipeline_id,
+            "repo_path": self.repo_path,
+            "ref": self.ref,
+            "resolved_sha": self.resolved_sha,
+            "objective": self.objective,
+            "status": self.status.value,
+            "final_patch_run_id": self.final_patch_run_id,
+            "final_patch_sha256": self.final_patch_sha256,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
+class PipelineStageRecord:
+    """Snapshot of a row in the `pipeline_stages` table."""
+
+    pipeline_id: str
+    stage_seq: int
+    stage_name: str
+    attempt: int
+    run_id: str
+    status: str
+    verdict: str | None
+    summary: str | None
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pipeline_id": self.pipeline_id,
+            "stage_seq": self.stage_seq,
+            "stage_name": self.stage_name,
+            "attempt": self.attempt,
+            "run_id": self.run_id,
+            "status": self.status,
+            "verdict": self.verdict,
+            "summary": self.summary,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
+class PipelineInspection:
+    """Full ledger view of a pipeline including its ordered stage records."""
+
+    pipeline: PipelineRecord
+    stages: tuple[PipelineStageRecord, ...]
+    final_patch_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pipeline": self.pipeline.to_dict(),
+            "stages": [s.to_dict() for s in self.stages],
+            "final_patch_path": self.final_patch_path,
+        }
+
+
+def _row_to_pipeline(row: sqlite3.Row) -> PipelineRecord:
+    return PipelineRecord(
+        pipeline_id=row["pipeline_id"],
+        repo_path=row["repo_path"],
+        ref=row["ref"],
+        resolved_sha=row["resolved_sha"],
+        objective=row["objective"],
+        status=PipelineStatus(row["status"]),
+        final_patch_run_id=row["final_patch_run_id"],
+        final_patch_sha256=row["final_patch_sha256"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_pipeline_stage(row: sqlite3.Row) -> PipelineStageRecord:
+    return PipelineStageRecord(
+        pipeline_id=row["pipeline_id"],
+        stage_seq=row["stage_seq"],
+        stage_name=row["stage_name"],
+        attempt=row["attempt"],
+        run_id=row["run_id"],
+        status=row["status"],
+        verdict=row["verdict"],
+        summary=row["summary"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 def _row_to_run(row: sqlite3.Row) -> RunRecord:
@@ -808,3 +1003,307 @@ class RunLedger:
             events = tuple(self.get_events(run.run_id))
             artifacts = tuple(self.get_artifacts(run.run_id))
             return RunInspection(run=run, events=events, artifacts=artifacts)
+
+    def _next_stage_seq(self, pipeline_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(stage_seq), 0) + 1 AS next_seq FROM pipeline_stages WHERE pipeline_id = ?",
+            (pipeline_id,),
+        ).fetchone()
+        return int(row["next_seq"]) if row is not None else 1
+
+    def create_pipeline(
+        self,
+        *,
+        pipeline_id: str,
+        repo_path: str | Path,
+        ref: str,
+        resolved_sha: str,
+        objective: str,
+    ) -> PipelineRecord:
+        """Create a new pipeline record in status CREATED."""
+        safe_id = _validate_run_id(pipeline_id)
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO pipelines (
+                        pipeline_id, repo_path, ref, resolved_sha, objective,
+                        status, final_patch_run_id, final_patch_sha256, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        safe_id,
+                        str(repo_path),
+                        ref,
+                        resolved_sha,
+                        objective,
+                        PipelineStatus.CREATED.value,
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                self._conn.execute("ROLLBACK")
+                raise LedgerError(f"Failed to create pipeline {safe_id!r}: {exc}") from exc
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._secure_db_files()
+            return self.get_pipeline(safe_id)
+
+    def transition_pipeline_status(
+        self,
+        pipeline_id: str,
+        new_status: PipelineStatus | str,
+        *,
+        final_patch_run_id: str | None = None,
+        final_patch_sha256: str | None = None,
+    ) -> PipelineRecord:
+        """Atomically transition a pipeline's status enforcing fail-closed approval rules."""
+        safe_id = _validate_run_id(pipeline_id)
+        try:
+            target = (
+                new_status if isinstance(new_status, PipelineStatus) else PipelineStatus(new_status)
+            )
+        except ValueError as exc:
+            raise LedgerTransitionError(f"Unknown pipeline status: {new_status!r}") from exc
+
+        if target is PipelineStatus.APPROVED:
+            if not final_patch_run_id or not final_patch_sha256:
+                raise LedgerError(
+                    "APPROVED pipeline requires non-empty final_patch_run_id and final_patch_sha256."
+                )
+            _validate_run_id(final_patch_run_id)
+        elif final_patch_run_id is not None or final_patch_sha256 is not None:
+            raise LedgerError(
+                f"Pipeline status {target.value!r} must not set final_patch_run_id or final_patch_sha256."
+            )
+
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM pipelines WHERE pipeline_id = ?",
+                    (safe_id,),
+                ).fetchone()
+                if row is None:
+                    raise LedgerNotFoundError(f"Pipeline not found: {safe_id!r}")
+                current = PipelineStatus(row["status"])
+                if target not in VALID_PIPELINE_TRANSITIONS[current]:
+                    raise LedgerTransitionError(
+                        f"Invalid transition for pipeline {safe_id!r}: {current.value} -> {target.value}"
+                    )
+                next_patch_run_id = (
+                    row["final_patch_run_id"] if final_patch_run_id is None else final_patch_run_id
+                )
+                next_patch_sha = (
+                    row["final_patch_sha256"] if final_patch_sha256 is None else final_patch_sha256
+                )
+                self._conn.execute(
+                    """
+                    UPDATE pipelines
+                    SET status = ?,
+                        final_patch_run_id = ?,
+                        final_patch_sha256 = ?,
+                        updated_at = ?
+                    WHERE pipeline_id = ?
+                    """,
+                    (target.value, next_patch_run_id, next_patch_sha, now, safe_id),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._secure_db_files()
+            return self.get_pipeline(safe_id)
+
+    def record_pipeline_stage(
+        self,
+        *,
+        pipeline_id: str,
+        stage_name: str,
+        attempt: int,
+        run_id: str,
+        status: str,
+        verdict: str | None = None,
+        summary: str | None = None,
+    ) -> PipelineStageRecord:
+        """Append a stage row referencing an existing run_id."""
+        safe_pid = _validate_run_id(pipeline_id)
+        safe_rid = _validate_run_id(run_id)
+        if stage_name not in VALID_PIPELINE_STAGES:
+            raise LedgerError(
+                f"Invalid pipeline stage_name {stage_name!r}; expected one of {sorted(VALID_PIPELINE_STAGES)}."
+            )
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            raise LedgerError(f"attempt must be an integer >= 1, got {attempt!r}")
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                seq = self._next_stage_seq(safe_pid)
+                self._conn.execute(
+                    """
+                    INSERT INTO pipeline_stages (
+                        pipeline_id, stage_seq, stage_name, attempt, run_id,
+                        status, verdict, summary, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        safe_pid,
+                        seq,
+                        stage_name,
+                        attempt,
+                        safe_rid,
+                        status,
+                        verdict,
+                        summary,
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                self._conn.execute("ROLLBACK")
+                raise LedgerError(
+                    f"Failed to record stage {stage_name!r} for pipeline {safe_pid!r}: {exc}"
+                ) from exc
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._secure_db_files()
+            return PipelineStageRecord(
+                pipeline_id=safe_pid,
+                stage_seq=seq,
+                stage_name=stage_name,
+                attempt=attempt,
+                run_id=safe_rid,
+                status=status,
+                verdict=verdict,
+                summary=summary,
+                created_at=now,
+                updated_at=now,
+            )
+
+    def update_pipeline_stage(
+        self,
+        pipeline_id: str,
+        stage_seq: int,
+        *,
+        status: str,
+        verdict: str | None = None,
+        summary: str | None = None,
+    ) -> PipelineStageRecord:
+        """Update status, verdict, and summary for an existing pipeline stage."""
+        safe_pid = _validate_run_id(pipeline_id)
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE pipeline_stages
+                    SET status = ?,
+                        verdict = ?,
+                        summary = ?,
+                        updated_at = ?
+                    WHERE pipeline_id = ? AND stage_seq = ?
+                    """,
+                    (status, verdict, summary, now, safe_pid, stage_seq),
+                )
+                if cur.rowcount == 0:
+                    raise LedgerNotFoundError(
+                        f"Pipeline stage not found: {safe_pid!r} seq={stage_seq}"
+                    )
+                row = self._conn.execute(
+                    "SELECT * FROM pipeline_stages WHERE pipeline_id = ? AND stage_seq = ?",
+                    (safe_pid, stage_seq),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._secure_db_files()
+            assert row is not None
+            return _row_to_pipeline_stage(row)
+
+    def store_pipeline_patch(self, pipeline_id: str, patch_text: str) -> tuple[Path, str, int]:
+        """Persist the final approved fix.patch (0o600) under `<artifact_dir>/<pipeline_id>/`."""
+        safe_pid = _validate_run_id(pipeline_id)
+        with self._lock:
+            pipe = self.get_pipeline(safe_pid)
+            if pipe.status is not PipelineStatus.APPROVED:
+                raise LedgerError(
+                    f"Refusing to store final fix.patch for unapproved pipeline {safe_pid!r} ({pipe.status.value})."
+                )
+            data = patch_text.encode("utf-8")
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != pipe.final_patch_sha256:
+                raise LedgerError(
+                    f"Final patch SHA-256 mismatch for pipeline {safe_pid!r}."
+                )
+            _ensure_private_dir(self.artifact_dir)
+            return write_private_file(self.artifact_dir / safe_pid, "fix.patch", data)
+
+    def get_pipeline(self, pipeline_id: str) -> PipelineRecord:
+        safe_pid = _validate_run_id(pipeline_id)
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM pipelines WHERE pipeline_id = ?",
+                    (safe_pid,),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    raise LedgerNotFoundError(
+                        f"Pipeline not found (schema not migrated): {safe_pid!r}"
+                    ) from exc
+                raise LedgerError(f"Failed to query pipeline {safe_pid!r}: {exc}") from exc
+            if row is None:
+                raise LedgerNotFoundError(f"Pipeline not found: {safe_pid!r}")
+            return _row_to_pipeline(row)
+
+    def list_pipelines(self, limit: int = 20) -> list[PipelineRecord]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise LedgerError(f"limit must be an integer >= 1, got {limit!r}")
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM pipelines ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise LedgerError(f"Failed to list pipelines: {exc}") from exc
+            return [_row_to_pipeline(row) for row in rows]
+
+    def get_pipeline_stages(self, pipeline_id: str) -> list[PipelineStageRecord]:
+        safe_pid = _validate_run_id(pipeline_id)
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM pipeline_stages WHERE pipeline_id = ? ORDER BY stage_seq ASC",
+                    (safe_pid,),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    return []
+                raise LedgerError(f"Failed to query pipeline stages for {safe_pid!r}: {exc}") from exc
+            return [_row_to_pipeline_stage(row) for row in rows]
+
+    def inspect_pipeline(self, pipeline_id: str) -> PipelineInspection:
+        with self._lock:
+            pipe = self.get_pipeline(pipeline_id)
+            stages = tuple(self.get_pipeline_stages(pipe.pipeline_id))
+            patch_candidate = self.artifact_dir / pipe.pipeline_id / "fix.patch"
+            final_patch_path = str(patch_candidate) if patch_candidate.is_file() else None
+            return PipelineInspection(
+                pipeline=pipe,
+                stages=stages,
+                final_patch_path=final_patch_path,
+            )

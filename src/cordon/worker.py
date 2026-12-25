@@ -32,6 +32,8 @@ from typing import IO, Any
 SCHEMA_VERSION = "1.0"
 VALID_STATUSES: frozenset[str] = frozenset({"ok", "error", "blocked", "refused"})
 VALID_MODES: frozenset[str] = frozenset({"ro", "rw"})
+VALID_ROLES: frozenset[str] = frozenset({"default", "recon", "patch", "judge"})
+VALID_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
 
 MAX_FILE_BYTES = 1_048_576
 MAX_READ_LINES = 400
@@ -45,8 +47,22 @@ MAX_HTTP_ERROR_BYTES = 65_536
 MAX_LIST_ENTRIES = 200
 MAX_PATTERN_LEN = 500
 MAX_SUMMARY_CHARS = 32_768
+MAX_CANDIDATE_FILES = 100
+MAX_CANDIDATE_FILE_CHARS = 1024
+MAX_BLOCKING_ISSUES = 50
+MAX_BLOCKING_ISSUE_CHARS = 2048
 MAX_TURNS_LIMIT = 100
 _READ_CHUNK_BYTES = 32_768
+_INPUT_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _log_progress(message: str) -> None:
+    """Write a single flushed progress line to stderr (never stdout, never secrets)."""
+    try:
+        sys.stderr.write(f"[cordon-worker] {message}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 PROXY_BUDGET_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -171,6 +187,7 @@ class WorkerTask:
     mode: str
     route_prefix: str
     model: str
+    role: str = "default"
     max_turns: int = 12
     verify_cmd: tuple[str, ...] | None = None
     allowed_target_files: tuple[str, ...] = ()
@@ -323,11 +340,24 @@ def load_task_spec(path: Path, *, env_mode: str | None = None) -> WorkerTask:
         "retry_max_seconds", _get("retry_max_seconds", 8.0)
     )
 
+    role = _get("role", "default")
+    if role is None:
+        role = "default"
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise WorkerConfigError(
+            f"role must be one of {sorted(VALID_ROLES)}, got {role!r}"
+        )
+    if role in ("recon", "judge") and mode != "ro":
+        raise WorkerConfigError(f"role {role!r} requires mode 'ro', got {mode!r}.")
+    if role == "patch" and mode != "rw":
+        raise WorkerConfigError(f"role 'patch' requires mode 'rw', got {mode!r}.")
+
     return WorkerTask(
         objective=objective,
         mode=mode,
         route_prefix=route_prefix,
         model=model.strip(),
+        role=role,
         max_turns=max_turns,
         verify_cmd=verify_cmd,
         allowed_target_files=allowed_target_files,
@@ -482,20 +512,34 @@ class WorkspaceTools:
         workdir: Path,
         mode: str,
         *,
+        role: str = "default",
+        input_dir: Path | None = None,
         verify_cmd: tuple[str, ...] | None = None,
         allowed_target_files: tuple[str, ...] = (),
         verify_timeout_seconds: float = 30.0,
     ) -> None:
         if mode not in VALID_MODES:
             raise WorkerConfigError(f"Invalid mode: {mode!r}")
+        if role not in VALID_ROLES:
+            raise WorkerConfigError(f"Invalid role: {role!r}")
         self.workdir = Path(os.path.realpath(workdir))
         self.mode = mode
+        self.role = role
         self.verify_cmd = verify_cmd
         self.allowed_target_files = allowed_target_files
         self.verify_timeout_seconds = verify_timeout_seconds
         self.verify_state: dict[str, Any] | None = None
+        self.input_dir: Path | None = None
 
         active = {"list_dir", "read_file", "search_text", "finish"}
+        if input_dir is not None and os.path.lexists(input_dir):
+            try:
+                ist = os.lstat(input_dir)
+                if not stat.S_ISLNK(ist.st_mode) and stat.S_ISDIR(ist.st_mode):
+                    self.input_dir = Path(os.path.realpath(input_dir))
+                    active.add("read_input")
+            except OSError:
+                pass
         if mode == "rw":
             active.add("replace_in_file")
             active.add("write_file")
@@ -574,6 +618,36 @@ class WorkspaceTools:
             },
         ]
 
+        if self.input_dir is not None:
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_input",
+                        "description": "Read a bounded slice of lines from a read-only host-provided input file under /cordon/input/.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "name": {
+                                    "type": "string",
+                                    "description": "Single filename inside /cordon/input/ (e.g. 'fix.patch' or 'verify_summary.json').",
+                                },
+                                "start_line": {
+                                    "type": "integer",
+                                    "description": "1-based starting line number (default 1).",
+                                },
+                                "max_lines": {
+                                    "type": "integer",
+                                    "description": f"Maximum lines to return (1-{MAX_READ_LINES}, default 200).",
+                                },
+                            },
+                            "required": ["name"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }
+            )
+
         if self.mode == "rw":
             schemas.append(
                 {
@@ -628,6 +702,46 @@ class WorkspaceTools:
                     }
                 )
 
+        finish_props: dict[str, Any] = {
+            "status": {
+                "type": "string",
+                "enum": sorted(VALID_STATUSES),
+                "description": "Final task status.",
+            },
+            "summary": {
+                "type": "string",
+                "description": "Concise summary of findings or changes made.",
+            },
+            "findings": {
+                "type": "array",
+                "description": "List of structured findings or strings.",
+                "items": {},
+            },
+        }
+        finish_required: list[str] = ["status", "summary"]
+        if self.role == "recon":
+            finish_props["candidate_files"] = {
+                "type": "array",
+                "description": "Relative POSIX file paths recommended for patching.",
+                "items": {"type": "string"},
+            }
+            finish_props["root_cause"] = {
+                "type": "string",
+                "description": "Concise root-cause diagnosis.",
+            }
+        elif self.role == "judge":
+            finish_props["verdict"] = {
+                "type": "string",
+                "enum": sorted(VALID_VERDICTS),
+                "description": "Independent review verdict: 'approve' or 'reject'.",
+            }
+            finish_props["blocking_issues"] = {
+                "type": "array",
+                "description": "Concrete blocking issues requiring fixes when verdict is 'reject'.",
+                "items": {"type": "string"},
+            }
+            finish_required = ["status", "summary", "verdict", "blocking_issues"]
+
         schemas.append(
             {
                 "type": "function",
@@ -636,23 +750,8 @@ class WorkspaceTools:
                     "description": "Complete the task and emit the final structured result.",
                     "parameters": {
                         "type": "object",
-                        "properties": {
-                            "status": {
-                                "type": "string",
-                                "enum": sorted(VALID_STATUSES),
-                                "description": "Final task status.",
-                            },
-                            "summary": {
-                                "type": "string",
-                                "description": "Concise summary of findings or changes made.",
-                            },
-                            "findings": {
-                                "type": "array",
-                                "description": "List of structured findings or strings.",
-                                "items": {},
-                            },
-                        },
-                        "required": ["status", "summary"],
+                        "properties": finish_props,
+                        "required": finish_required,
                         "additionalProperties": False,
                     },
                 },
@@ -673,6 +772,12 @@ class WorkspaceTools:
             if name == "read_file":
                 return self._read_file(
                     path=args.get("path"),
+                    start_line=args.get("start_line", 1),
+                    max_lines=args.get("max_lines", 200),
+                )
+            if name == "read_input":
+                return self._read_input(
+                    name=args.get("name"),
                     start_line=args.get("start_line", 1),
                     max_lines=args.get("max_lines", 200),
                 )
@@ -810,6 +915,79 @@ class WorkspaceTools:
         return {
             "ok": True,
             "path": rel,
+            "start_line": start_line,
+            "end_line": end_line,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "content": "".join(out_parts),
+        }
+
+    def _read_input(self, *, name: Any, start_line: Any = 1, max_lines: Any = 200) -> dict[str, Any]:
+        if self.input_dir is None:
+            raise ToolError("No host input directory is mounted.")
+        if (
+            not isinstance(name, str)
+            or not _INPUT_FILENAME_RE.fullmatch(name)
+            or name in (".", "..")
+        ):
+            raise ToolError(f"Invalid input filename: {name!r}")
+        if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+            raise ToolError("start_line must be an integer >= 1.")
+        if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
+            raise ToolError("max_lines must be an integer >= 1.")
+        max_lines = min(max_lines, MAX_READ_LINES)
+
+        target = self.input_dir / name
+        if not os.path.lexists(target):
+            raise ToolError(f"Input file does not exist: {name!r}")
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode):
+            raise ToolError(f"Symlinks are forbidden in input directory: {name!r}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"Input entry is not a regular file: {name!r}")
+        resolved = Path(os.path.realpath(target))
+        if resolved.parent != self.input_dir:
+            raise ToolError(f"Input path escapes input directory: {name!r}")
+
+        text, _ = self._read_regular_utf8(target, name)
+        lines = text.splitlines(keepends=True)
+        total_lines = len(lines)
+
+        if total_lines == 0 or start_line > total_lines:
+            return {
+                "ok": True,
+                "name": name,
+                "start_line": start_line,
+                "end_line": start_line - 1,
+                "total_lines": total_lines,
+                "truncated": False,
+                "content": "",
+            }
+
+        start_idx = start_line - 1
+        end_idx_limit = min(total_lines, start_idx + max_lines)
+        out_parts: list[str] = []
+        used_bytes = 0
+        truncated = end_idx_limit < total_lines
+        end_line = start_line - 1
+
+        for idx in range(start_idx, end_idx_limit):
+            line = lines[idx]
+            line_bytes = line.encode("utf-8")
+            if used_bytes + len(line_bytes) > MAX_READ_OUTPUT_BYTES:
+                if not out_parts:
+                    trimmed, _ = _truncate_utf8_bytes(line, MAX_READ_OUTPUT_BYTES)
+                    out_parts.append(trimmed)
+                    end_line = idx + 1
+                truncated = True
+                break
+            out_parts.append(line)
+            used_bytes += len(line_bytes)
+            end_line = idx + 1
+
+        return {
+            "ok": True,
+            "name": name,
             "start_line": start_line,
             "end_line": end_line,
             "total_lines": total_lines,
@@ -1243,6 +1421,7 @@ class OpenAICompatChatClient(ChatClient):
                     ) from exc
                 if exc.code in (429, 503) and attempt < self.max_retries:
                     delay = self._backoff_delay(attempt, retry_after)
+                    _log_progress(f"retry={attempt + 1} status={exc.code} sleep={delay:.1f}s")
                     self._sleep(delay)
                     continue
                 raise ChatClientError(
@@ -1256,6 +1435,7 @@ class OpenAICompatChatClient(ChatClient):
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if attempt < self.max_retries:
                     delay = self._backoff_delay(attempt, None)
+                    _log_progress(f"retry={attempt + 1} status=transport_error sleep={delay:.1f}s")
                     self._sleep(delay)
                     continue
                 raise ChatClientError(
@@ -1270,6 +1450,31 @@ def build_system_prompt(task: WorkerTask) -> str:
     """Build the default concise system prompt for the reference worker."""
     if task.system_prompt:
         return task.system_prompt
+
+    if task.role == "recon":
+        return "\n".join(
+            [
+                "You are a read-only reconnaissance worker running inside a sandbox at /work.",
+                "Mode: ro.",
+                "Use only the provided tools. Never attempt to access .git, .github, symlinks, or paths outside /work.",
+                "Inspect the repository to determine the root cause and the minimal set of concrete relative POSIX file paths that need edits.",
+                "Do not propose glob patterns or files under .git or .github.",
+                "When done, call finish(status, summary, findings, candidate_files, root_cause).",
+            ]
+        )
+
+    if task.role == "judge":
+        return "\n".join(
+            [
+                "You are an independent cold-review judge running inside a read-only sandbox.",
+                "Mode: ro.",
+                "IMPORTANT: /work contains the UNPATCHED BASE COMMIT for inspecting surrounding code context.",
+                "The proposed unified diff is in /cordon/input/fix.patch and host-computed verification metrics are in /cordon/input/verify_summary.json.",
+                "Read both files using read_input(name='fix.patch') and read_input(name='verify_summary.json') (paginating with start_line/max_lines if truncated).",
+                "Evaluate the diff strictly against the original objective, surrounding code context, and host verification results.",
+                "When done, call finish(status, summary, findings, verdict, blocking_issues) where verdict is 'approve' or 'reject'.",
+            ]
+        )
 
     lines = [
         "You are a scoped software diagnostic and coding worker running inside a sandbox at /work.",
@@ -1288,7 +1493,54 @@ def build_system_prompt(task: WorkerTask) -> str:
     return "\n".join(lines)
 
 
-def _validate_finish_args(args: dict[str, Any]) -> tuple[str, str, list[Any]]:
+def _validate_recon_stage_output(args: dict[str, Any]) -> dict[str, Any]:
+    raw_candidates = args.get("candidate_files", [])
+    if raw_candidates is None:
+        raw_candidates = []
+    if not isinstance(raw_candidates, list):
+        raise ToolError("candidate_files must be a list of strings.")
+    clean_candidates: list[str] = []
+    for idx, item in enumerate(raw_candidates):
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            raise ToolError(f"candidate_files[{idx}] must be a non-empty string without NUL bytes.")
+        if len(item) > MAX_CANDIDATE_FILE_CHARS:
+            raise ToolError(f"candidate_files[{idx}] exceeds {MAX_CANDIDATE_FILE_CHARS} characters.")
+        if len(clean_candidates) >= MAX_CANDIDATE_FILES:
+            break
+        clean_candidates.append(item.strip())
+
+    raw_root_cause = args.get("root_cause", "")
+    if raw_root_cause is None:
+        raw_root_cause = ""
+    if not isinstance(raw_root_cause, str) or "\x00" in raw_root_cause:
+        raise ToolError("root_cause must be a string without NUL bytes.")
+    if len(raw_root_cause) > MAX_SUMMARY_CHARS:
+        raw_root_cause = raw_root_cause[:MAX_SUMMARY_CHARS]
+    return {"candidate_files": clean_candidates, "root_cause": raw_root_cause}
+
+
+def _validate_judge_stage_output(args: dict[str, Any]) -> dict[str, Any]:
+    verdict = args.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
+        raise ToolError(f"verdict must be one of {sorted(VALID_VERDICTS)}.")
+    raw_issues = args.get("blocking_issues", [])
+    if not isinstance(raw_issues, list):
+        raise ToolError("blocking_issues must be a list of strings.")
+    clean_issues: list[str] = []
+    for idx, item in enumerate(raw_issues):
+        if not isinstance(item, str) or "\x00" in item:
+            raise ToolError(f"blocking_issues[{idx}] must be a string without NUL bytes.")
+        if len(clean_issues) >= MAX_BLOCKING_ISSUES:
+            break
+        clean_issues.append(item[:MAX_BLOCKING_ISSUE_CHARS])
+    return {"verdict": verdict, "blocking_issues": clean_issues}
+
+
+def _validate_finish_args(
+    args: dict[str, Any],
+    *,
+    role: str = "default",
+) -> tuple[str, str, list[Any], dict[str, Any] | None]:
     status = args.get("status")
     if not isinstance(status, str) or status not in VALID_STATUSES:
         raise ToolError(f"status must be one of {sorted(VALID_STATUSES)}.")
@@ -1305,7 +1557,13 @@ def _validate_finish_args(args: dict[str, Any]) -> tuple[str, str, list[Any]]:
         if not isinstance(item, (dict, str)):
             raise ToolError(f"findings[{idx}] must be an object or string.")
         clean_findings.append(item)
-    return status, summary, clean_findings
+
+    stage_output: dict[str, Any] | None = None
+    if role == "recon":
+        stage_output = _validate_recon_stage_output(args)
+    elif role == "judge":
+        stage_output = _validate_judge_stage_output(args)
+    return status, summary, clean_findings, stage_output
 
 
 def _build_result(
@@ -1317,11 +1575,12 @@ def _build_result(
     verify: dict[str, Any] | None = None,
     artifacts: list[Any] | None = None,
     diagnostics: list[Any] | None = None,
+    stage_output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     safe_summary = summary.replace("\x00", "")
     if len(safe_summary) > MAX_SUMMARY_CHARS:
         safe_summary = safe_summary[:MAX_SUMMARY_CHARS]
-    return {
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "status": status if status in VALID_STATUSES else "error",
         "summary": safe_summary,
@@ -1331,6 +1590,9 @@ def _build_result(
         "artifacts": [] if artifacts is None else artifacts,
         "diagnostics": [] if diagnostics is None else diagnostics,
     }
+    if stage_output is not None:
+        result["stage_output"] = stage_output
+    return result
 
 
 def _parse_tool_call_args(raw_args: Any) -> dict[str, Any]:
@@ -1350,11 +1612,15 @@ def run_worker(
     task: WorkerTask,
     workdir: Path,
     client: ChatClient,
+    *,
+    input_dir: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Execute the bounded tool-calling loop and return (result_dict, exit_code)."""
     tools = WorkspaceTools(
         workdir=workdir,
         mode=task.mode,
+        role=task.role,
+        input_dir=input_dir,
         verify_cmd=task.verify_cmd,
         allowed_target_files=task.allowed_target_files,
         verify_timeout_seconds=task.verify_timeout_seconds,
@@ -1367,6 +1633,7 @@ def run_worker(
     diagnostics: list[dict[str, Any]] = []
 
     for turn in range(1, task.max_turns + 1):
+        _log_progress(f"turn={turn}/{task.max_turns} calling {task.route_prefix}/chat/completions")
         try:
             assistant_msg = client.complete(messages, tool_schemas)
         except ChatClientError as exc:
@@ -1392,7 +1659,7 @@ def run_worker(
 
         tool_calls = assistant_msg.get("tool_calls")
         if isinstance(tool_calls, list) and tool_calls:
-            finish_result: tuple[str, str, list[Any]] | None = None
+            finish_result: tuple[str, str, list[Any], dict[str, Any] | None] | None = None
             for idx, tc in enumerate(tool_calls):
                 if not isinstance(tc, dict):
                     call_id = f"call_{turn}_{idx}"
@@ -1423,6 +1690,7 @@ def run_worker(
                 try:
                     parsed_args = _parse_tool_call_args(fn.get("arguments"))
                 except (json.JSONDecodeError, ValueError) as exc:
+                    _log_progress(f"turn={turn} tool={fn_name} error")
                     messages.append(
                         {
                             "role": "tool",
@@ -1439,8 +1707,9 @@ def run_worker(
 
                 if fn_name == "finish":
                     try:
-                        finish_result = _validate_finish_args(parsed_args)
+                        finish_result = _validate_finish_args(parsed_args, role=task.role)
                     except ToolError as exc:
+                        _log_progress(f"turn={turn} tool=finish error")
                         messages.append(
                             {
                                 "role": "tool",
@@ -1449,6 +1718,7 @@ def run_worker(
                             }
                         )
                         continue
+                    _log_progress(f"turn={turn} tool=finish ok")
                     messages.append(
                         {
                             "role": "tool",
@@ -1458,6 +1728,8 @@ def run_worker(
                     )
                 else:
                     tool_out = tools.execute(fn_name, parsed_args)
+                    outcome = "ok" if tool_out.get("ok") else "error"
+                    _log_progress(f"turn={turn} tool={fn_name} {outcome}")
                     messages.append(
                         {
                             "role": "tool",
@@ -1467,7 +1739,7 @@ def run_worker(
                     )
 
             if finish_result is not None:
-                status, summary, findings = finish_result
+                status, summary, findings, stage_output = finish_result
                 return (
                     _build_result(
                         status=status,
@@ -1476,6 +1748,7 @@ def run_worker(
                         turns_used=turn,
                         verify=tools.verify_state,
                         diagnostics=diagnostics,
+                        stage_output=stage_output,
                     ),
                     0 if status == "ok" else 1,
                 )
@@ -1484,31 +1757,78 @@ def run_worker(
         content = assistant_msg.get("content")
         if isinstance(content, str) and content.strip():
             text = content.strip()
+            parsed_final: Any = None
             if text.startswith("{"):
                 try:
                     parsed_final = json.loads(text)
                 except (json.JSONDecodeError, ValueError):
                     parsed_final = None
-                if (
-                    isinstance(parsed_final, dict)
-                    and parsed_final.get("status") in VALID_STATUSES
-                    and isinstance(parsed_final.get("summary"), str)
-                ):
-                    raw_findings = parsed_final.get("findings", [])
-                    findings = raw_findings if isinstance(raw_findings, list) else []
-                    safe_findings = [f for f in findings if isinstance(f, (dict, str))]
-                    status = str(parsed_final["status"])
-                    return (
-                        _build_result(
-                            status=status,
-                            summary=parsed_final["summary"],
-                            findings=safe_findings,
-                            turns_used=turn,
-                            verify=tools.verify_state,
-                            diagnostics=diagnostics,
-                        ),
-                        0 if status == "ok" else 1,
+            if task.role == "judge":
+                if isinstance(parsed_final, dict):
+                    try:
+                        status, summary, safe_findings, stage_output = _validate_finish_args(
+                            parsed_final, role="judge"
+                        )
+                    except ToolError as exc:
+                        diagnostics.append({"code": "missing_judge_verdict", "message": str(exc)})
+                    else:
+                        return (
+                            _build_result(
+                                status=status,
+                                summary=summary,
+                                findings=safe_findings,
+                                turns_used=turn,
+                                verify=tools.verify_state,
+                                diagnostics=diagnostics,
+                                stage_output=stage_output,
+                            ),
+                            0 if status == "ok" else 1,
+                        )
+                else:
+                    diagnostics.append(
+                        {
+                            "code": "missing_judge_verdict",
+                            "message": "Judge exited without calling finish(verdict=...).",
+                        }
                     )
+                return (
+                    _build_result(
+                        status="error",
+                        summary="Judge failed to provide a valid structured verdict.",
+                        findings=[],
+                        turns_used=turn,
+                        verify=tools.verify_state,
+                        diagnostics=diagnostics,
+                    ),
+                    1,
+                )
+            if (
+                isinstance(parsed_final, dict)
+                and parsed_final.get("status") in VALID_STATUSES
+                and isinstance(parsed_final.get("summary"), str)
+            ):
+                raw_findings = parsed_final.get("findings", [])
+                findings = raw_findings if isinstance(raw_findings, list) else []
+                safe_findings = [f for f in findings if isinstance(f, (dict, str))]
+                status = str(parsed_final["status"])
+                stage_output: dict[str, Any] | None = None
+                if task.role == "recon":
+                    try:
+                        stage_output = _validate_recon_stage_output(parsed_final)
+                    except ToolError:
+                        stage_output = {"candidate_files": [], "root_cause": ""}
+                return (
+                    _build_result(
+                        status=status,
+                        summary=parsed_final["summary"],
+                        findings=safe_findings,
+                        turns_used=turn,
+                        verify=tools.verify_state,
+                        diagnostics=diagnostics,
+                        stage_output=stage_output,
+                    ),
+                    0 if status == "ok" else 1,
+                )
             return (
                 _build_result(
                     status="ok",
@@ -1592,6 +1912,11 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
         default=os.environ.get("CORDON_WORKDIR", "/work"),
         help="Workspace root directory.",
     )
+    parser.add_argument(
+        "--input-dir",
+        default=os.environ.get("CORDON_INPUT_DIR"),
+        help="Optional read-only host-provided input directory (/cordon/input).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1600,6 +1925,18 @@ def main(argv: list[str] | None = None) -> int:
     result_path = Path(args.result_path)
     workdir = Path(args.workdir)
     task_spec_path = Path(args.task_spec)
+    input_dir: Path | None = None
+    if args.input_dir:
+        input_dir = Path(args.input_dir)
+    else:
+        default_input = Path("/cordon/input")
+        try:
+            if os.path.lexists(default_input):
+                ist = os.lstat(default_input)
+                if not stat.S_ISLNK(ist.st_mode) and stat.S_ISDIR(ist.st_mode):
+                    input_dir = default_input
+        except OSError:
+            pass
 
     try:
         task = load_task_spec(task_spec_path, env_mode=os.environ.get("CORDON_MODE"))
@@ -1630,7 +1967,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"cordon worker: {exc}\n")
         return 1
 
-    result, exit_code = run_worker(task, workdir, client)
+    result, exit_code = run_worker(task, workdir, client, input_dir=input_dir)
     try:
         write_result_atomic(result_path, result)
     except (WorkerError, OSError) as exc:

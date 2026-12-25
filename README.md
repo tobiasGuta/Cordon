@@ -2,7 +2,7 @@
 
 **Cordon** is a model-agnostic, kernel-isolated execution harness and policy gate for AI coding agents on Linux.
 
-## Milestones 1–4A
+## Milestones 1–4B
 
 Cordon keeps zero third-party runtime dependencies (Python 3.12+ standard library only), zero webhooks, and zero GitHub API calls:
 
@@ -10,6 +10,7 @@ Cordon keeps zero third-party runtime dependencies (Python 3.12+ standard librar
 - **Milestone 2 (Policy Gate & Ledger):** Host-side canonical patch extraction, secret scanning, path/diff policy gates (`POLICY_REJECTED` exit code `3`), and SQLite WAL `RunLedger` with `0o600` artifacts.
 - **Milestone 3 (Host LLM Proxy):** Credential-injecting host Unix domain socket HTTP/1.1 proxy with loopback bridge (`/cordon/bridge.py`), anti-SSRF/smuggling defenses, streaming secret scrubbing, budgets, and audit logging.
 - **Milestone 4A (Contract Sockets & Reference Stdlib Worker):** Dedicated `/cordon/task.json` (`0o444`) and `/cordon/out/result.json` (`0o700` dir, host `lstat`/`O_NOFOLLOW`/`512 KiB` validation) sockets, self-contained stdlib worker (`/cordon/worker.py`) for OpenAI-compatible `/chat/completions` endpoints, and the end-to-end `cordon run` CLI.
+- **Milestone 4B (Multi-Stage Local Orchestrator — `cordon pipeline`):** Deterministic **Recon (`ro`) → Patcher (`rw`) → Host Verify (`ro`, no-proxy) → Cold Judge (`ro`)** pipeline with strict Recon scope narrowing, `/cordon/input/` read-only review mounts, stage-scoped proxy route isolation, additive SQLite `pipelines`/`pipeline_stages` tables, and `cordon pipelines` / `cordon inspect-pipeline`.
 
 See [AGENTS.md](AGENTS.md) for permanent engineering invariants and [docs/CONTRACT.md](docs/CONTRACT.md) for the model-agnostic worker I/O contract.
 
@@ -55,6 +56,24 @@ Run the reference stdlib coding/diagnostic worker via `HostLLMProxy` (using `exa
   --allow-path math_utils.py \
   --ledger ~/.local/state/cordon/ledger.sqlite3
 ```
+
+Run a full multi-stage pipeline (**Recon → Patcher → Host Verify → Cold Judge**, using `examples/pipeline-gemini.toml`):
+
+```bash
+.venv/bin/cordon pipeline \
+  --repo /path/to/repo \
+  --task "Fix the failing unit test in math_utils.py" \
+  --proxy-config examples/gemini-proxy.toml \
+  --pipeline-config examples/pipeline-gemini.toml \
+  --verify-cmd-json '["/usr/bin/python3", "-m", "unittest", "-v"]' \
+  --allow-path math_utils.py \
+  --ledger ~/.local/state/cordon/ledger.sqlite3
+
+.venv/bin/cordon pipelines --ledger ~/.local/state/cordon/ledger.sqlite3
+.venv/bin/cordon inspect-pipeline <pipeline_id> --ledger ~/.local/state/cordon/ledger.sqlite3
+```
+
+Pipeline exit codes: `0` (`APPROVED`), `1` (`FAILED`), `2` (CLI/config error), `3` (`REJECTED_POLICY`), `4` (`REJECTED_JUDGE`), `5` (`REJECTED_VERIFY`), `124` (`TIMED_OUT`).
 
 ## Tests
 

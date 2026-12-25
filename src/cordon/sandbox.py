@@ -23,6 +23,8 @@ DEFAULT_MAX_OUTPUT_BYTES = 1_048_576
 DEFAULT_TASKS_MAX = 64
 MAX_WORKER_RESULT_BYTES = 524_288
 MAX_TASK_SPEC_BYTES = 524_288
+MAX_INPUT_FILES_TOTAL_BYTES = 262_144
+MAX_INPUT_FILES_COUNT = 32
 MAX_WORKER_SUMMARY_CHARS = 32_768
 VALID_WORKER_RESULT_STATUSES: frozenset[str] = frozenset({"ok", "error", "blocked", "refused"})
 
@@ -30,6 +32,7 @@ _MEMORY_MAX_RE = re.compile(r"^[1-9][0-9]*[KMGT]?$")
 _MEMORY_SWAP_MAX_RE = re.compile(r"^(0|[1-9][0-9]*[KMGT]?)$")
 _CPU_QUOTA_RE = re.compile(r"^[1-9][0-9]*(\.[0-9]+)?%$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INPUT_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _READ_CHUNK_BYTES = 65_536
 _SYSTEMD_HOST_ENV_KEYS: tuple[str, ...] = (
     "PATH",
@@ -41,11 +44,12 @@ _RESERVED_PROXY_ENV_KEYS: frozenset[str] = frozenset(
     {"CORDON_PROXY_SOCK", "CORDON_PROXY_TOKEN", "CORDON_PROXY_URL"}
 )
 _RESERVED_TASK_ENV_KEYS: frozenset[str] = frozenset(
-    {"CORDON_WORKDIR", "CORDON_TASK_SPEC", "CORDON_RESULT_PATH"}
+    {"CORDON_WORKDIR", "CORDON_TASK_SPEC", "CORDON_RESULT_PATH", "CORDON_INPUT_DIR"}
 )
 _RESERVED_CORDON_DESTS: frozenset[str] = frozenset(
     {
         "/cordon/task.json",
+        "/cordon/input",
         "/cordon/out",
         "/cordon/out/result.json",
         "/cordon/worker.py",
@@ -56,6 +60,7 @@ _RESERVED_CORDON_DESTS: frozenset[str] = frozenset(
 _SANDBOX_PROXY_SOCK_PATH = "/cordon/proxy.sock"
 _SANDBOX_BRIDGE_PATH = "/cordon/bridge.py"
 _SANDBOX_TASK_SPEC_PATH = "/cordon/task.json"
+_SANDBOX_INPUT_DIR = "/cordon/input"
 _SANDBOX_OUT_DIR = "/cordon/out"
 _SANDBOX_RESULT_PATH = "/cordon/out/result.json"
 _SANDBOX_WORKER_PATH = "/cordon/worker.py"
@@ -135,6 +140,7 @@ class SandboxConfig:
     proxy_token: str | None = None
     enable_loopback_bridge: bool = True
     task_spec: Mapping[str, Any] | None = None
+    input_files: Mapping[str, str | bytes] | None = None
     mount_worker: bool = False
 
     def __post_init__(self) -> None:
@@ -178,7 +184,11 @@ class SandboxConfig:
             if not isinstance(dst, str) or not dst.startswith("/") or "\x00" in dst:
                 raise SandboxConfigError(f"Invalid extra_ro_binds destination: {dst!r}")
             norm_dst = os.path.normpath(dst)
-            if norm_dst in _RESERVED_CORDON_DESTS or norm_dst.startswith("/cordon/out/"):
+            if (
+                norm_dst in _RESERVED_CORDON_DESTS
+                or norm_dst.startswith("/cordon/out/")
+                or norm_dst.startswith("/cordon/input/")
+            ):
                 raise SandboxConfigError(
                     f"extra_ro_binds destination collides with reserved Cordon path: {dst!r}"
                 )
@@ -211,6 +221,40 @@ class SandboxConfig:
                         f"sandbox mode {self.mode.value!r}."
                     )
             object.__setattr__(self, "task_spec", cloned)
+
+        if self.input_files is not None:
+            if not isinstance(self.input_files, Mapping):
+                raise SandboxConfigError(
+                    f"input_files must be a mapping, got {type(self.input_files).__name__}"
+                )
+            if len(self.input_files) > MAX_INPUT_FILES_COUNT:
+                raise SandboxConfigError(
+                    f"input_files exceeds maximum count of {MAX_INPUT_FILES_COUNT}."
+                )
+            validated_inputs: dict[str, bytes] = {}
+            total_bytes = 0
+            for name, content in self.input_files.items():
+                if (
+                    not isinstance(name, str)
+                    or not _INPUT_FILENAME_RE.fullmatch(name)
+                    or name in (".", "..")
+                ):
+                    raise SandboxConfigError(f"Invalid input_files filename: {name!r}")
+                if isinstance(content, str):
+                    data = content.encode("utf-8")
+                elif isinstance(content, bytes):
+                    data = content
+                else:
+                    raise SandboxConfigError(
+                        f"input_files[{name!r}] must be str or bytes, got {type(content).__name__}"
+                    )
+                total_bytes += len(data)
+                if total_bytes > MAX_INPUT_FILES_TOTAL_BYTES:
+                    raise SandboxConfigError(
+                        f"input_files exceeds maximum total size of {MAX_INPUT_FILES_TOTAL_BYTES} bytes."
+                    )
+                validated_inputs[name] = data
+            object.__setattr__(self, "input_files", validated_inputs)
 
         if self.proxy_socket_path is not None:
             sock_path = Path(self.proxy_socket_path)
@@ -297,6 +341,12 @@ def validate_worker_result(data: Any) -> dict[str, Any]:
         and not isinstance(data["diagnostics"], list)
     ):
         raise ValueError("diagnostics must be a list.")
+    if (
+        "stage_output" in data
+        and data["stage_output"] is not None
+        and not isinstance(data["stage_output"], dict)
+    ):
+        raise ValueError("stage_output must be an object or null.")
     return dict(data)
 
 
@@ -495,6 +545,7 @@ def _build_bwrap_args(
     bwrap_bin: str,
     empty_ro_guard_dir: Path | None,
     task_file: Path | None = None,
+    input_dir: Path | None = None,
     out_dir: Path | None = None,
 ) -> list[str]:
     if guards.needs_empty_guard_dir and empty_ro_guard_dir is None:
@@ -551,6 +602,7 @@ def _build_bwrap_args(
 
     needs_cordon_dir = (
         (config.task_spec is not None)
+        or (config.input_files is not None)
         or config.mount_worker
         or (config.proxy_socket_path is not None)
     )
@@ -567,6 +619,12 @@ def _build_bwrap_args(
         sandbox_env["CORDON_WORKDIR"] = "/work"
         sandbox_env["CORDON_TASK_SPEC"] = _SANDBOX_TASK_SPEC_PATH
         sandbox_env["CORDON_RESULT_PATH"] = _SANDBOX_RESULT_PATH
+
+    if config.input_files is not None:
+        if input_dir is None:
+            raise SandboxConfigError("input_dir is required when input_files is configured.")
+        args.extend(["--ro-bind", str(input_dir), _SANDBOX_INPUT_DIR])
+        sandbox_env["CORDON_INPUT_DIR"] = _SANDBOX_INPUT_DIR
 
     if config.mount_worker:
         worker_path = Path(__file__).resolve().parent / "worker.py"
@@ -602,6 +660,7 @@ def build_sandbox_argv(
     empty_ro_guard_dir: Path | None = None,
     unit_name: str | None = None,
     task_file: Path | None = None,
+    input_dir: Path | None = None,
     out_dir: Path | None = None,
 ) -> tuple[list[str], str]:
     """Build the full systemd-run + bwrap argv list and transient unit name."""
@@ -618,6 +677,7 @@ def build_sandbox_argv(
         bwrap_bin=bwrap_bin,
         empty_ro_guard_dir=empty_ro_guard_dir,
         task_file=task_file,
+        input_dir=input_dir,
         out_dir=out_dir,
     )
 
@@ -710,6 +770,7 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
     empty_ro_guard_dir: Path | None = None
     ctrl_dir: Path | None = None
     ctrl_task_file: Path | None = None
+    ctrl_input_dir: Path | None = None
     ctrl_out_dir: Path | None = None
     worker_result: dict[str, Any] | None = None
     worker_result_error: str | None = None
@@ -731,9 +792,12 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             empty_ro_guard_dir = Path(guard_tmpdir.name)
             os.chmod(empty_ro_guard_dir, 0o555)
 
-        if config.task_spec is not None:
+        if config.task_spec is not None or config.input_files is not None:
             ctrl_dir = Path(tempfile.mkdtemp(prefix="cordon-ctrl-"))
             os.chmod(ctrl_dir, 0o700)
+
+        if config.task_spec is not None:
+            assert ctrl_dir is not None
             ctrl_task_file = ctrl_dir / "task.json"
             task_payload = json.dumps(config.task_spec, indent=2, sort_keys=True, allow_nan=False) + "\n"
             ctrl_task_file.write_text(task_payload, encoding="utf-8")
@@ -741,6 +805,25 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             ctrl_out_dir = ctrl_dir / "out"
             ctrl_out_dir.mkdir(mode=0o700)
             os.chmod(ctrl_out_dir, 0o700)
+
+        if config.input_files is not None:
+            assert ctrl_dir is not None
+            ctrl_input_dir = ctrl_dir / "input"
+            ctrl_input_dir.mkdir(mode=0o700)
+            for name, data in config.input_files.items():
+                assert isinstance(data, bytes)
+                target = ctrl_input_dir / name
+                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                        fh.flush()
+                finally:
+                    try:
+                        os.chmod(target, 0o444)
+                    except OSError:
+                        pass
+            os.chmod(ctrl_input_dir, 0o555)
 
         if guards.github_guard == "create_stub":
             github_path.mkdir(mode=0o555)
@@ -752,6 +835,7 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> SandboxResu
             empty_ro_guard_dir=empty_ro_guard_dir,
             unit_name=unit_name,
             task_file=ctrl_task_file,
+            input_dir=ctrl_input_dir,
             out_dir=ctrl_out_dir,
         )
 
