@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cordon"
+version = "0.1.0"
+description = "Model-agnostic, kernel-isolated execution harness and policy gate for AI coding agents on Linux"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+cordon = "cordon.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cordon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

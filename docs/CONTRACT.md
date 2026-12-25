@@ -1,0 +1,111 @@
+# Cordon Worker I/O Contract (v1.0)
+
+This document defines the model-agnostic interface ("the electrical sockets") between the **Cordon** host harness and any future worker process. Cordon does not care whether a worker is a CLI tool, a local script, or an AI coding agent adapter; any worker conforming to this contract runs inside the same kernel-isolated boundary.
+
+## 1. Mount Topology
+
+Every worker executes inside a `bwrap` mount namespace with `cwd` set to `/work`.
+
+| Sandbox Path | Access | Backing Source | Notes |
+| --- | --- | --- | --- |
+| `/usr` | `ro` | Host `/usr` | Base OS binaries and stdlib only. Host `.venv` and `~/.local` are never mounted. |
+| `/lib`, `/lib64`, `/bin` | `ro` / symlink | Host paths | Mirrored as `--symlink` on merged-`/usr` hosts, otherwise `--ro-bind`. |
+| `/dev` | minimal dev | `bwrap --dev /dev` | Minimal pseudo-devices only. |
+| `/proc` | fresh procfs | `bwrap --proc /proc` | Scoped to the sandbox PID namespace. |
+| `/tmp` | `rw` (ephemeral) | `--tmpfs /tmp` | Discarded on exit. |
+| `/home/sandbox` | `rw` (ephemeral) | `--tmpfs /home/sandbox` | Empty fake `$HOME`; host `$HOME` and `~/.ssh` are absent. |
+| `/work` | `ro` or `rw` | Detached ephemeral Git worktree | Controlled by `CORDON_MODE`. |
+| `/work/.git` | `ro` (masked) | `/dev/null` (file) or empty `0o555` dir | Masked in both `ro` and `rw` modes to hide host paths and prevent tampering. |
+| `/work/.github` | `ro` (enforced) | Existing `.github/` or empty `0o555` guard dir | In `rw` mode, always overlaid read-only so workers cannot create, edit, rename, or delete CI workflows. Symlink or non-directory `.github` fails closed. |
+| `/cordon/task.json` | `ro` | Host-generated temp JSON file | Read-only task specification (future worker stage; path reserved in v1.0). |
+| `/cordon/out/result.json` | `rw` (dedicated dir) | Host-created temp output directory | Writable even when `/work` is `ro` so read-only workers can emit structured results. |
+
+> **Milestone 1 status:** `sandbox.py` currently supports `extra_ro_binds` and `extra_env` primitives to mount `/cordon/task.json` and bind future worker artifacts. Dedicated `/cordon/out` orchestration is wired in a later milestone without changing this contract.
+
+## 2. Environment Allowlist
+
+Sandboxes always run with `--clearenv`. Only the following variables are permitted by default:
+
+| Variable | Value | Required |
+| --- | --- | --- |
+| `HOME` | `/home/sandbox` | Yes |
+| `PATH` | `/usr/bin:/bin` | Yes |
+| `LANG` | `C.UTF-8` | Yes |
+| `LC_ALL` | `C.UTF-8` | Yes |
+| `CORDON_MODE` | `ro` or `rw` | Yes |
+| `CORDON_WORKDIR` | `/work` | Reserved for worker runs |
+| `CORDON_TASK_SPEC` | `/cordon/task.json` | Reserved for worker runs |
+| `CORDON_RESULT_PATH` | `/cordon/out/result.json` | Reserved for worker runs |
+
+No host environment variables, tokens, SSH agent sockets, or credentials are ever passed into the sandbox.
+
+## 3. Task Spec JSON (`/cordon/task.json`)
+
+Written by the host before starting the worker and mounted read-only:
+
+```json
+{
+  "schema_version": "1.0",
+  "run_id": "cordon-20261224T213000Z-a1b2c3d4",
+  "mode": "rw",
+  "repo": {
+    "ref": "HEAD",
+    "commit_sha": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "workdir": "/work",
+  "limits": {
+    "memory_max": "512M",
+    "memory_swap_max": "0",
+    "cpu_quota": "100%",
+    "tasks_max": 64,
+    "timeout_seconds": 60.0,
+    "max_output_bytes": 1048576
+  },
+  "task": {}
+}
+```
+
+- `schema_version`: Semantic contract version (`"1.0"`).
+- `run_id`: Unique host-assigned execution identifier.
+- `mode`: `"ro"` (review/analysis) or `"rw"` (authorized workspace edit).
+- `repo`: Exact detached commit SHA resolved on the host prior to mounting.
+- `workdir`: Always `"/work"`.
+- `limits`: Effective cgroup, timeout, and output-cap limits enforced by the harness.
+- `task`: Opaque JSON object carrying task-specific inputs for the worker adapter.
+
+## 4. Worker Result JSON (`/cordon/out/result.json`)
+
+Written by the worker before exiting (optional for raw `cordon exec` commands):
+
+```json
+{
+  "schema_version": "1.0",
+  "status": "ok",
+  "summary": "Brief human-readable outcome",
+  "artifacts": [],
+  "diagnostics": []
+}
+```
+
+- `schema_version`: Must be `"1.0"`.
+- `status`: One of `"ok"`, `"error"`, `"blocked"`, or `"refused"`.
+- `summary`: Short plain-text summary (untrusted input; host validates length/encoding).
+- `artifacts`: List of structured artifact descriptors (relative paths under `/work` or `/cordon/out`).
+- `diagnostics`: List of structured diagnostic objects/messages emitted by the worker.
+
+## 5. Host-Side Diff & Verification Contract
+
+The worker's `result.json` is strictly advisory. After the sandbox terminates (and all sandbox processes are reaped), the **host harness** produces the authoritative execution record:
+
+1. **Execution envelope** (`SandboxResult`):
+   - `exit_code`: Process exit code (negative or `128+sig` when signaled, e.g., `137` on OOM kill).
+   - `stdout` / `stderr`: UTF-8-decoded captured output, bounded to `max_output_bytes` per stream.
+   - `stdout_truncated` / `stderr_truncated`: Booleans flagging whether output exceeded `max_output_bytes`.
+   - `timed_out`: Boolean flagging wall-clock timeout termination.
+   - `duration_ms`: Monotonic wall-clock duration in milliseconds.
+2. **Canonical workspace diff** (computed on the host against the unmasked bare mirror & detached worktree):
+   - Tracked changes (`git diff`) and untracked files (`git status --porcelain`).
+   - Policy gates enforced on the host:
+     - In `ro` mode: diff MUST be empty.
+     - In all modes: zero modifications, creations, deletions, or symlink substitutions under `.github/` or `.git`.
+3. **Teardown**: The host guarantees removal of the transient `systemd-run` scope, any Cordon-created mountpoint stubs, and the temporary `cordon-run-*` directory (bare mirror + detached worktree) even after timeouts, OOM kills, or worker errors.
