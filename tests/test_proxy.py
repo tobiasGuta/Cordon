@@ -30,6 +30,7 @@ from cordon.proxy import (
     _is_ip_allowed,
     _join_upstream_path,
     _SecretStreamScrubber,
+    _validate_request_target,
     run_host_proxy,
 )
 
@@ -387,6 +388,37 @@ def test_host_header_and_path_joining_helpers() -> None:
     assert _join_upstream_path("", "", None) == "/"
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/v1/%2e%2e/x",
+        "/v1/%252e%252e/x",
+        "/v1/%25252e%25252e/x",
+        "/v1/%2525252e%2525252e/x",
+        "/v1/a%25252fb",
+        "/v1/a%2525255cb",
+        "/v1/a%25252500b",
+    ],
+)
+def test_request_target_rejects_any_depth_of_encoded_traversal(target: str) -> None:
+    _, _, err = _validate_request_target(target)
+    assert err == "path_traversal"
+
+
+def test_request_target_allows_benign_percent_encoding() -> None:
+    for target, expected_query in (
+        ("/v1/chat/completions", None),
+        ("/v1/models/a%20b", None),
+        ("/v1/models/%2541", None),
+        ("/v1/models?x=%25252e", "x=%25252e"),
+        ("/v1/bad%zzescape", None),
+    ):
+        path, query, err = _validate_request_target(target)
+        assert err is None, target
+        assert path == target.split("?", 1)[0]
+        assert query == expected_query
+
+
 def test_socket_permissions_and_cleanup(tmp_path: Path) -> None:
     cfg = ProxyConfig(
         routes=(
@@ -615,6 +647,9 @@ def test_smuggling_traversal_and_token_blocking(tmp_path: Path) -> None:
                 ("GET", "/mock/../../admin"),
                 ("GET", "/mock/%2e%2e/admin"),
                 ("GET", "/mock/%252e%252e/admin"),
+                ("GET", "/mock/%25252e%25252e/admin"),
+                ("GET", "/mock/%2525252e%2525252e/admin"),
+                ("GET", "/mock/a%25252fb"),
                 ("GET", "/mock/a%2fb"),
                 ("GET", "/mock/a\\b"),
                 ("GET", "/mock/user@evil/path"),

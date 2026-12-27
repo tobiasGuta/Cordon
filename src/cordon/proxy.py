@@ -587,6 +587,9 @@ def _sanitize_audit_path(raw_target: str, secret_strs: Sequence[str]) -> str:
     return result
 
 
+_MAX_PERCENT_DECODE_PASSES = 2
+
+
 def _validate_request_target(raw_target: str) -> tuple[str, str | None, str | None]:
     """Validate origin-form target against forwarding/traversal/authority tricks.
 
@@ -612,9 +615,11 @@ def _validate_request_target(raw_target: str) -> tuple[str, str | None, str | No
     if any(seg in (".", "..") for seg in path_only.split("/") if seg):
         return path_only, None, "path_traversal"
 
-    # Check raw and iteratively percent-decoded forms (up to 2 passes)
+    # Check raw and iteratively percent-decoded forms. Every intermediate form is
+    # validated; a target that is still decodable after the final permitted pass
+    # is rejected (fail closed) rather than forwarded with an unchecked remainder.
     cur = path_only
-    for _ in range(2):
+    for _ in range(_MAX_PERCENT_DECODE_PASSES):
         lower = cur.lower()
         if "%00" in lower or "%2f" in lower or "%5c" in lower:
             return path_only, None, "path_traversal"
@@ -626,6 +631,9 @@ def _validate_request_target(raw_target: str) -> tuple[str, str | None, str | No
         if any(seg in (".", "..") for seg in decoded.split("/") if seg):
             return path_only, None, "path_traversal"
         cur = decoded
+    else:
+        if unquote(cur) != cur:
+            return path_only, None, "path_traversal"
 
     return path_only, (raw_query if sep else None), None
 
