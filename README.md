@@ -14,6 +14,80 @@ Cordon keeps zero third-party runtime dependencies (Python 3.12+ standard librar
 
 See [AGENTS.md](AGENTS.md) for permanent engineering invariants and [docs/CONTRACT.md](docs/CONTRACT.md) for the model-agnostic worker I/O contract.
 
+## How Cordon Works
+
+### Host Containment & Proxy Boundary
+
+```mermaid
+flowchart LR
+    Repo["Source Git Repo"] --> WT["ephemeral_worktree()<br/>bare mirror (--no-hardlinks)<br/>+ detached worktree"]
+    WT --> SB
+
+    subgraph Host["Host Process (Trusted)"]
+        WT
+        Policy["Policy Gate<br/>extract_and_evaluate_patch()<br/>temp index, secret & path checks"]
+        Proxy["HostLLMProxy (UDS)<br/>token check, percent-decode<br/>& SSRF guard, budgets,<br/>secret injection & scrubber"]
+        Ledger["RunLedger (SQLite WAL)<br/>runs, events, pipelines,<br/>0o600 artifacts"]
+        APIKEY["Host Env API Keys<br/>(never enter sandbox)"]
+    end
+
+    APIKEY --> Proxy
+    Proxy --> Ledger
+
+    subgraph SB["Sandbox: systemd-run --user --scope + bwrap --unshare-all --clearenv"]
+        Work["/work (ro or rw)<br/>/work/.git masked (ro)<br/>/work/.github guarded (ro)"]
+        Inputs["/cordon/task.json (ro)<br/>/cordon/input/ (ro, optional)"]
+        Worker["/cordon/worker.py (ro)<br/>stdlib only, no shell"]
+        Bridge["/cordon/bridge.py (ro)<br/>127.0.0.1:&lt;port&gt; -&gt; UDS"]
+        Out["/cordon/out/result.json (rw)<br/>host lstat / O_NOFOLLOW / 512 KiB cap"]
+        Worker --> Work
+        Worker --> Inputs
+        Worker --> Out
+        Worker -- "CORDON_PROXY_URL<br/>+ ephemeral token" --> Bridge
+    end
+
+    Bridge -- "/cordon/proxy.sock (0o600)" --> Proxy
+    Proxy -- "DNS-pinned HTTPS/HTTP<br/>(no 3xx redirects)" --> LLM["Allowlisted Upstream<br/>LLM API"]
+    WT -- "post-exit host diff" --> Policy
+    Out --> Ledger
+    Policy --> Ledger
+```
+
+### Multi-Stage Pipeline (`cordon pipeline`)
+
+```mermaid
+flowchart TD
+    Start["Objective + --allow-path<br/>+ pinned commit SHA"] --> Recon["1. Recon (ro, role=recon)<br/>fresh worktree + stage proxy"]
+    Recon -->|"status=ok"| Scope["Host resolve_patcher_scope()<br/>narrow to valid candidates<br/>(never widens --allow-path)"]
+    Recon -->|"error / timeout"| Fail1["FAILED (1) / TIMED_OUT (124)"]
+
+    Scope --> Patch["2. Patcher (rw, role=patch)<br/>objective + effective scope + Recon brief<br/>(+ retry feedback if attempt > 1)"]
+    Patch -->|"error / timeout"| Fail1
+    Patch -->|"worker ok"| Gate["Host Policy Gate<br/>extract_and_evaluate_patch()"]
+
+    Gate -->|"POLICY_REJECTED"| RejPolicy["REJECTED_POLICY (3)<br/>no retry"]
+    Gate -->|"empty diff"| Fail1
+    Gate -->|"approved patch"| HasVerify{"verify_cmd<br/>configured?"}
+
+    HasVerify -->|"yes"| Verify["3. Host Verify (ro, no proxy)<br/>git apply to fresh worktree<br/>runs verify_cmd in sandbox"]
+    HasVerify -->|"no"| SkipJudge
+
+    Verify -->|"fail / timeout"| RetryV{"attempt &lt;<br/>max_patch_attempts?"}
+    RetryV -->|"yes (verify tails)"| Patch
+    RetryV -->|"no"| RejVerify["REJECTED_VERIFY (5)"]
+    Verify -->|"exit 0"| SkipJudge{"skip_judge?"}
+
+    SkipJudge -->|"yes"| Approved["APPROVED (0)"]
+    SkipJudge -->|"no"| Judge["4. Cold Judge (ro, role=judge)<br/>unpatched base commit<br/>fix.patch + verify_summary.json<br/>(trust_notice; zero Patcher history)"]
+
+    Judge -->|"verdict=approve"| Approved
+    Judge -->|"verdict=reject"| RetryJ{"attempt &lt;<br/>max_patch_attempts?"}
+    RetryJ -->|"yes (blocking_issues)"| Patch
+    RetryJ -->|"no"| RejJudge["REJECTED_JUDGE (4)"]
+    Judge -->|"error / invalid / missing verdict"| RejJudge
+    Judge -->|"timeout"| Fail1
+```
+
 ## Prerequisites (Linux)
 
 - Python 3.12+ (`/usr/bin/python3` for commands inside the sandbox)
